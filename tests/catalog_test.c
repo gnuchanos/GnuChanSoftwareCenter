@@ -12,6 +12,10 @@ static void test_catalog_metadata(void) {
         "Description-en: A web browser\n"
         " that follows Debian package metadata.\n"
         "Description-md5: 1234567890abcdef\n"
+        "Maintainer: Example Maintainer <maintainer@example.invalid>\n"
+        "Homepage: https://example.invalid/browser\n"
+        "Installed-Size: 2048\n"
+        "Size: 409600\n"
         "Tag: role::program, interface::graphical,\n"
         " web::browser, use::browsing\n"
         "\n"
@@ -30,6 +34,17 @@ static void test_catalog_metadata(void) {
         "Version: 1.0\n"
         "Section: science\n"
         "Description: Scientific tools\n"
+        "\n"
+        "Package: sample-fonts\n"
+        "Version: 2.0\n"
+        "Section: fonts\n"
+        "Description: A sample font family\n"
+        "\n"
+        "Package: font-tool\n"
+        "Version: 1.0\n"
+        "Section: misc\n"
+        "Description: Font support tool\n"
+        "Tag: role::font\n"
         "\n";
     FILE *fp = fmemopen((void *)catalog, sizeof(catalog) - 1, "r");
     assert(fp != NULL);
@@ -41,6 +56,14 @@ static void test_catalog_metadata(void) {
     assert(browser->category == CATEGORY_BROWSER);
     assert(strstr(browser->desc, "Debian package metadata") != NULL);
     assert(view_matches(VIEW_BROWSER, browser));
+    assert(strcmp(browser->maintainer,
+                   "Example Maintainer <maintainer@example.invalid>") == 0);
+    assert(strcmp(browser->homepage,
+                   "https://example.invalid/browser") == 0);
+    assert(browser->installed_size_kb == 2048);
+    assert(browser->download_size_bytes == 409600);
+    assert(pkg_matches_search(browser, "Example Maintainer"));
+    assert(pkg_matches_search(browser, "1.0"));
 
     Package *library = pkg_find("web-library");
     assert(library != NULL);
@@ -51,6 +74,17 @@ static void test_catalog_metadata(void) {
     Package *science = pkg_find("science-tool");
     assert(education && education->category == CATEGORY_EDUCATION);
     assert(science && science->category == CATEGORY_SCIENCE);
+
+    Package *fonts = pkg_find("sample-fonts");
+    Package *font_tool = pkg_find("font-tool");
+    assert(fonts && fonts->category == CATEGORY_FONTS);
+    assert(view_matches(VIEW_FONTS, fonts));
+    assert(pkg_matches_search(fonts, "sample font"));
+    assert(font_tool && font_tool->category == CATEGORY_FONTS);
+    assert(view_matches(VIEW_FONTS, font_tool));
+    assert(valid_package_name("libc6:amd64"));
+    assert(!valid_package_name("libc6:amd64:invalid"));
+    assert(!valid_package_name("libc6:"));
 }
 
 static void test_apt_updates(void) {
@@ -74,16 +108,27 @@ static void test_apt_updates(void) {
 }
 
 static void test_sidebar_and_repo_configs(void) {
+    assert(run_queue_button_x(0) == LIST_LEFT);
+    assert(run_queue_button_x(1) == LIST_LEFT + 108);
+    assert(bulk_update_button_x(0) == LIST_LEFT + 108);
+    assert(bulk_update_button_x(1) == LIST_LEFT + 216);
+    assert(gnuchan_update_button_x(0) == LIST_LEFT + 256);
+    assert(gnuchan_update_button_x(1) == LIST_LEFT + 364);
+
     int browser_visible = 0;
     int education_visible = 0;
     int science_visible = 0;
+    int fonts_visible = 0;
     for (int i = 0; i < sidebar_count; i++) {
         assert(strcmp(sidebar_items[i].label_en, "Other") != 0);
         browser_visible |= sidebar_items[i].view == VIEW_BROWSER;
         education_visible |= sidebar_items[i].view == VIEW_EDUCATION;
         science_visible |= sidebar_items[i].view == VIEW_SCIENCE;
+        fonts_visible |= sidebar_items[i].view == VIEW_FONTS;
     }
-    assert(browser_visible && education_visible && science_visible);
+    assert(browser_visible && education_visible && science_visible &&
+           fonts_visible);
+    assert(strcmp(GNUCHANSOFTWARECENTER_VERSION, "0.3.0") == 0);
 
     int wm_config_fixed = 0;
     int browser_config_fixed = 0;
@@ -109,12 +154,14 @@ static void test_system_catalog(void) {
     assert(pkg_count > 1000);
 
     int browser_count = 0;
+    int font_count = 0;
     for (Package *p = pkg_head; p; p = p->next) {
         browser_count += p->category == CATEGORY_BROWSER;
+        font_count += p->category == CATEGORY_FONTS;
     }
-    assert(browser_count > 0);
-    printf("APT catalog parsed: %d packages, %d browser(s)\n",
-           pkg_count, browser_count);
+    assert(browser_count > 0 && font_count > 0);
+    printf("APT catalog parsed: %d packages, %d browser(s), %d font package(s)\n",
+           pkg_count, browser_count, font_count);
 }
 
 int main(int argc, char **argv) {

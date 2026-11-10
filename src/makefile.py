@@ -275,14 +275,15 @@ def install_config() -> None:
 
 def read_settings_values(path: Path) -> dict[str, bool | str]:
     values: dict[str, bool | str] = {
-        "Version": "0.2.0",
+        "Version": "0.3.0",
         "ShowInstalled": False,
         "CheckUpdates": True,
         "PackageManager": "apt",
         "RequireAuth": True,
+        "Source": "apt",
     }
     assignment = re.compile(
-        r"\b(Version|ShowInstalled|CheckUpdates|PackageManager|RequireAuth)"
+        r"\b(Version|ShowInstalled|CheckUpdates|PackageManager|RequireAuth|Source)"
         r"\s*=\s*(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|True|False)"
         r"(?=\s|,|\)|$)"
     )
@@ -293,7 +294,7 @@ def read_settings_values(path: Path) -> dict[str, bool | str]:
             if key in ("ShowInstalled", "CheckUpdates", "RequireAuth"):
                 if raw_value in ("True", "False"):
                     values[key] = raw_value == "True"
-            elif key in ("Version", "PackageManager"):
+            elif key in ("Version", "PackageManager", "Source"):
                 try:
                     parsed = ast.literal_eval(raw_value)
                 except (SyntaxError, ValueError):
@@ -303,6 +304,8 @@ def read_settings_values(path: Path) -> dict[str, bool | str]:
                 if key == "Version" and re.fullmatch(r"\d+(?:\.\d+){1,2}", parsed):
                     values[key] = parsed
                 elif key == "PackageManager" and parsed == "apt":
+                    values[key] = parsed
+                elif key == "Source" and parsed in ("apt", "flatpak"):
                     values[key] = parsed
 
     return values

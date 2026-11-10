@@ -33,6 +33,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -42,7 +43,7 @@
 
 #include "gnuchan_lang.h"
 
-#define GNUCHANSOFTWARECENTER_VERSION "0.2.0"
+#define GNUCHANSOFTWARECENTER_VERSION "0.3.0"
 
 /* --- boyutlar ------------------------------------------------------------ */
 
@@ -57,7 +58,7 @@ static int window_height = INITIAL_WIN_HEIGHT;
 
 #define SIDEBAR_W  220
 #define HEADER_H   44
-#define FOOTER_H   64
+#define FOOTER_H   144
 #define ITEM_H     26
 #define LIST_TOP   (HEADER_H + 10)
 #define LIST_LEFT  (SIDEBAR_W + 10)
@@ -72,9 +73,13 @@ static int window_height = INITIAL_WIN_HEIGHT;
 #define MAX_VERSION_LEN 64
 #define MAX_DESC_LEN 512
 #define MAX_TAGS_LEN 2048
+#define MAX_METADATA_LEN 160
+#define MAX_DEPENDS_LEN 512
 #define CMD_BUF_LEN 8192
 #define LINE_BUF_LEN 2048
 #define CONFIG_PATH_LEN 512
+#define MAX_QUEUE_ITEMS 128
+#define MAX_FLATPAK_REMOTES 64
 
 /* --- renkler ------------------------------------------------------------- */
 
@@ -111,14 +116,36 @@ typedef enum PackageCategory {
     CATEGORY_SCIENCE,
     CATEGORY_GAMES,
     CATEGORY_BROWSER,
+    CATEGORY_FONTS,
     CATEGORY_OTHER,
 } PackageCategory;
+
+typedef enum PackageSource {
+    SOURCE_APT,
+    SOURCE_FLATPAK,
+} PackageSource;
+
+typedef enum QueueAction {
+    QUEUE_INSTALL,
+    QUEUE_REMOVE,
+    QUEUE_UPDATE,
+    QUEUE_UPDATE_ALL,
+    QUEUE_GNUCHAN_UPDATE,
+} QueueAction;
 
 typedef struct Package {
     char name[MAX_NAME_LEN];
     char version[MAX_VERSION_LEN];
     char remote_version[MAX_VERSION_LEN];
     char desc[MAX_DESC_LEN];
+    char maintainer[MAX_METADATA_LEN];
+    char homepage[MAX_METADATA_LEN];
+    char depends[MAX_DEPENDS_LEN];
+    char license[MAX_METADATA_LEN];
+    char origin[MAX_METADATA_LEN];
+    unsigned long installed_size_kb;
+    unsigned long download_size_bytes;
+    PackageSource source;
     PkgState state;
     PackageCategory category;
     int is_gnuchan;      /* 1: GnuChan programi */
@@ -149,6 +176,7 @@ typedef enum ViewId {
     VIEW_SCIENCE,
     VIEW_GAMES,
     VIEW_BROWSER,
+    VIEW_FONTS,
 } ViewId;
 
 static ViewId current_view = VIEW_ALL;
@@ -167,6 +195,24 @@ static int show_installed_by_default = 0;
 static int check_updates_on_start = 1;
 static int require_authentication = 1;
 static int update_checks_disabled = 0;
+static PackageSource current_source = SOURCE_APT;
+static int flatpak_available = 0;
+static char flatpak_remotes[MAX_FLATPAK_REMOTES][MAX_METADATA_LEN];
+static int flatpak_remote_count = 0;
+static char source_status[256] = {0};
+static char progress_status[256] = {0};
+static int progress_percent = -1;
+static int queue_count = 0;
+static int queue_head = 0;
+static int queue_total = 0;
+static QueueAction operation_queue[MAX_QUEUE_ITEMS];
+static PackageSource operation_queue_source[MAX_QUEUE_ITEMS];
+static char operation_queue_package[MAX_QUEUE_ITEMS][MAX_NAME_LEN];
+static char operation_queue_remote[MAX_QUEUE_ITEMS][MAX_METADATA_LEN];
+static int queue_worker_running = 0;
+static int details_loading = 0;
+static int queue_completed = 0;
+static int detail_view = 0;
 static int loading_packages = 1;
 static int checking_updates = 0;
 static unsigned long state_revision = 0;
@@ -176,6 +222,14 @@ static int back_buffer_width = 0;
 static int back_buffer_height = 0;
 
 static volatile sig_atomic_t should_stop = 0;
+static void load_installed_packages(void);
+static void add_user_gnuchan_programs(const char *home);
+static void rebuild_visible_list(void);
+static int source_selector_x(void);
+static int bulk_update_button_x(int has_selected_package);
+static int run_queue_button_x(int has_selected_package);
+static int gnuchan_update_button_x(int has_selected_package);
+static int valid_flatpak_token(const char *token);
 
 /* --- GnuChan program listesi (repo adi -> program adi) ------------------ */
 
@@ -273,6 +327,9 @@ static void apply_center_setting(const char *key, const char *value) {
     } else if (strcmp(key, "RequireAuth") == 0) {
         require_authentication = parse_setting_bool(
             value, require_authentication);
+    } else if (strcmp(key, "Source") == 0) {
+        current_source = strcmp(value, "flatpak") == 0
+                             ? SOURCE_FLATPAK : SOURCE_APT;
     }
 }
 
@@ -362,6 +419,31 @@ static int run_cmd(const char *cmd, char *out, size_t out_size) {
         if (n + len < out_size) {
             memcpy(out + n, line, len);
             n += len;
+        }
+        char *text = line;
+        while (isspace((unsigned char)*text)) text++;
+        char *end = text + strlen(text);
+        while (end > text && isspace((unsigned char)end[-1])) *--end = '\0';
+        if (text[0]) {
+            pthread_mutex_lock(&state_mutex);
+            if (queue_worker_running) {
+                snprintf(progress_status, sizeof(progress_status), "%.250s", text);
+                char *percent = strstr(text, "pmstatus:");
+                if (percent) {
+                    percent = strchr(percent, ':');
+                    if (percent) {
+                        percent = strchr(percent + 1, ':');
+                        if (percent) {
+                            int value = atoi(percent + 1);
+                            if (value >= 0 && value <= 100) {
+                                progress_percent = value;
+                            }
+                        }
+                    }
+                }
+                state_revision++;
+            }
+            pthread_mutex_unlock(&state_mutex);
         }
     }
     out[n] = '\0';
@@ -552,6 +634,7 @@ static void pkg_add(const char *name, const char *version,
     snprintf(p->remote_version, sizeof(p->remote_version), "%s", version ? version : "");
     snprintf(p->desc, sizeof(p->desc), "%s", desc ? desc : "");
     p->state = state;
+    p->source = SOURCE_APT;
     p->category = category;
     p->is_gnuchan = is_gnuchan;
     p->has_update = has_update;
@@ -576,6 +659,7 @@ static int is_gnuchan_binary(const char *name) {
 static PackageCategory category_for_section(const char *section) {
     const char *base_section = strrchr(section, '/');
     if (base_section) section = base_section + 1;
+    if (strcmp(section, "fonts") == 0) return CATEGORY_FONTS;
     if (strncmp(section, "games", 5) == 0) return CATEGORY_GAMES;
     if (strncmp(section, "net", 3) == 0 ||
         strncmp(section, "web", 3) == 0 ||
@@ -691,14 +775,49 @@ static int is_browser_package(const char *description, const char *section,
 
 static void add_catalog_package(const char *name, const char *version,
                                 const char *description,
-                                const char *section, const char *tags) {
+                                const char *section, const char *tags,
+                                const char *maintainer, const char *homepage,
+                                const char *depends, const char *license,
+                                unsigned long installed_size_kb,
+                                unsigned long download_size_bytes) {
     if (!name[0]) return;
     PackageCategory category = category_for_section(section);
+    if (tag_list_contains(tags, "role::font") ||
+        tag_list_contains(tags, "use::font")) {
+        category = CATEGORY_FONTS;
+    }
     if (is_browser_package(description, section, tags)) {
         category = CATEGORY_BROWSER;
     }
     pkg_add(name, version, description, PKG_STATE_NOT_INSTALLED, category,
             is_gnuchan_binary(name), 0, 0);
+    Package *package = pkg_find(name);
+    if (package) {
+        if (version && version[0]) {
+            snprintf(package->remote_version, sizeof(package->remote_version),
+                     "%s", version);
+        }
+        if (maintainer && maintainer[0]) {
+            snprintf(package->maintainer, sizeof(package->maintainer), "%s",
+                     maintainer);
+        }
+        if (homepage && homepage[0]) {
+            snprintf(package->homepage, sizeof(package->homepage), "%s",
+                     homepage);
+        }
+        if (depends && depends[0]) {
+            snprintf(package->depends, sizeof(package->depends), "%s",
+                     depends);
+        }
+        if (license && license[0]) {
+            snprintf(package->license, sizeof(package->license), "%s",
+                     license);
+        }
+        if (installed_size_kb) package->installed_size_kb = installed_size_kb;
+        if (download_size_bytes) {
+            package->download_size_bytes = download_size_bytes;
+        }
+    }
 }
 
 static void append_catalog_field(char *destination, size_t capacity,
@@ -724,22 +843,38 @@ static void parse_available_catalog(FILE *fp) {
     char section[128] = {0};
     char description[MAX_DESC_LEN] = {0};
     char tags[MAX_TAGS_LEN] = {0};
-    enum { FIELD_NONE, FIELD_DESCRIPTION, FIELD_TAGS } field = FIELD_NONE;
+    char maintainer[MAX_METADATA_LEN] = {0};
+    char homepage[MAX_METADATA_LEN] = {0};
+    char depends[MAX_DEPENDS_LEN] = {0};
+    char license[MAX_METADATA_LEN] = {0};
+    unsigned long installed_size_kb = 0;
+    unsigned long download_size_bytes = 0;
+    enum { FIELD_NONE, FIELD_DESCRIPTION, FIELD_TAGS, FIELD_DEPENDS } field =
+        FIELD_NONE;
     while (fgets(line, sizeof(line), fp)) {
         if (line[0] == '\n' || line[0] == '\r') {
             pthread_mutex_lock(&state_mutex);
-            add_catalog_package(name, version, description, section, tags);
+            add_catalog_package(name, version, description, section, tags,
+                                maintainer, homepage, depends, license,
+                                installed_size_kb,
+                                download_size_bytes);
             pthread_mutex_unlock(&state_mutex);
             name[0] = version[0] = section[0] = description[0] = '\0';
             tags[0] = '\0';
+            maintainer[0] = homepage[0] = '\0';
+            depends[0] = '\0';
+            license[0] = '\0';
+            installed_size_kb = download_size_bytes = 0;
             field = FIELD_NONE;
             continue;
         }
         if (field != FIELD_NONE && isspace((unsigned char)line[0])) {
-            append_catalog_field(field == FIELD_DESCRIPTION ? description : tags,
-                                 field == FIELD_DESCRIPTION ? sizeof(description)
-                                                            : sizeof(tags),
-                                 line);
+            char *destination = field == FIELD_DESCRIPTION ? description
+                                : field == FIELD_TAGS ? tags : depends;
+            size_t capacity = field == FIELD_DESCRIPTION ? sizeof(description)
+                              : field == FIELD_TAGS ? sizeof(tags)
+                                                    : sizeof(depends);
+            append_catalog_field(destination, capacity, line);
             continue;
         }
         field = FIELD_NONE;
@@ -756,6 +891,25 @@ static void parse_available_catalog(FILE *fp) {
             snprintf(tags, sizeof(tags), "%.*s",
                      (int)strcspn(line + 5, "\r\n"), line + 5);
             field = FIELD_TAGS;
+        } else if (strncmp(line, "Maintainer: ", 12) == 0) {
+            snprintf(maintainer, sizeof(maintainer), "%.*s",
+                     (int)strcspn(line + 12, "\r\n"), line + 12);
+        } else if (strncmp(line, "Homepage: ", 10) == 0) {
+            snprintf(homepage, sizeof(homepage), "%.*s",
+                     (int)strcspn(line + 10, "\r\n"), line + 10);
+        } else if (strncmp(line, "License: ", 9) == 0) {
+            snprintf(license, sizeof(license), "%.*s",
+                     (int)strcspn(line + 9, "\r\n"), line + 9);
+        } else if (strncmp(line, "Depends: ", 9) == 0 ||
+                   strncmp(line, "Pre-Depends: ", 13) == 0) {
+            size_t offset = line[0] == 'D' ? 9 : 13;
+            snprintf(depends, sizeof(depends), "%.*s",
+                     (int)strcspn(line + offset, "\r\n"), line + offset);
+            field = FIELD_DEPENDS;
+        } else if (strncmp(line, "Installed-Size: ", 16) == 0) {
+            installed_size_kb = strtoul(line + 16, NULL, 10);
+        } else if (strncmp(line, "Size: ", 6) == 0) {
+            download_size_bytes = strtoul(line + 6, NULL, 10);
         } else if (strncmp(line, "Description: ", 13) == 0 ||
                    strncmp(line, "Description-", 12) == 0) {
             char *value = NULL;
@@ -777,7 +931,9 @@ static void parse_available_catalog(FILE *fp) {
         }
     }
     pthread_mutex_lock(&state_mutex);
-    add_catalog_package(name, version, description, section, tags);
+    add_catalog_package(name, version, description, section, tags, maintainer,
+                        homepage, depends, license, installed_size_kb,
+                        download_size_bytes);
     pthread_mutex_unlock(&state_mutex);
 }
 
@@ -799,6 +955,342 @@ static void load_available_packages(void) {
                                "apt-cache depo katalugunu okuyamadi"));
         pthread_mutex_unlock(&state_mutex);
     }
+}
+
+static int valid_flatpak_token(const char *token) {
+    if (!token || !token[0] || strlen(token) >= MAX_NAME_LEN) return 0;
+    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
+        if (!(isalnum(*p) || *p == '.' || *p == '_' || *p == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void add_flatpak_package(const char *application, const char *version,
+                                const char *remote, PkgState state) {
+    if (!valid_flatpak_token(application) ||
+        (remote && remote[0] && !valid_flatpak_token(remote))) {
+        return;
+    }
+    pthread_mutex_lock(&state_mutex);
+    pkg_add(application, version, "Flatpak application",
+            state, CATEGORY_OTHER, 0, 0, 0);
+    Package *package = pkg_find(application);
+    if (package) {
+        package->source = SOURCE_FLATPAK;
+        if (remote && remote[0]) {
+            snprintf(package->origin, sizeof(package->origin), "%s", remote);
+        }
+        if (version && version[0]) {
+            snprintf(package->remote_version, sizeof(package->remote_version),
+                     "%s", version);
+        }
+    }
+    pthread_mutex_unlock(&state_mutex);
+}
+
+static int parse_flatpak_applications(FILE *fp, const char *remote,
+                                      PkgState state, int with_metadata) {
+    char line[LINE_BUF_LEN];
+    int count = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char application[MAX_NAME_LEN] = {0};
+        char version[MAX_VERSION_LEN] = {0};
+        char origin[MAX_METADATA_LEN] = {0};
+        int fields = with_metadata
+            ? sscanf(line, "%255s %63s %159s", application, version, origin)
+            : sscanf(line, "%255s", application);
+        if (fields < 1 || strcasecmp(application, "application") == 0 ||
+            strcasecmp(application, "applicationid") == 0) continue;
+        const char *package_remote = with_metadata && origin[0]
+                                         ? origin : remote;
+        add_flatpak_package(application, with_metadata ? version : "",
+                            package_remote, state);
+        if (pkg_find(application) &&
+            pkg_find(application)->source == SOURCE_FLATPAK) count++;
+    }
+    return count;
+}
+
+static int read_flatpak_remote_list(void) {
+    flatpak_remote_count = 0;
+    char output[CMD_BUF_LEN * 4];
+    int rc = run_cmd("flatpak remotes --columns=name 2>/dev/null",
+                     output, sizeof(output));
+    if (rc != 0) return rc;
+    char *saveptr = NULL;
+    for (char *line = strtok_r(output, "\r\n", &saveptr); line;
+         line = strtok_r(NULL, "\r\n", &saveptr)) {
+        while (isspace((unsigned char)*line)) line++;
+        char *end = line + strlen(line);
+        while (end > line && isspace((unsigned char)end[-1])) *--end = '\0';
+        if (!valid_flatpak_token(line) ||
+            strcasecmp(line, "name") == 0) continue;
+        if (flatpak_remote_count >= MAX_FLATPAK_REMOTES) break;
+        snprintf(flatpak_remotes[flatpak_remote_count++],
+                 sizeof(flatpak_remotes[0]), "%s", line);
+    }
+    return 0;
+}
+
+static void load_flatpak_packages(void) {
+    char output[CMD_BUF_LEN * 4];
+    flatpak_available = run_cmd("command -v flatpak >/dev/null 2>&1", output,
+                                sizeof(output)) == 0;
+    if (!flatpak_available) {
+        pthread_mutex_lock(&state_mutex);
+        set_status(center_text(
+            "Flatpak is unavailable; install flatpak to use this source",
+            "Flatpak kullanilamiyor; bu kaynak icin flatpak kurun"));
+        state_revision++;
+        pthread_mutex_unlock(&state_mutex);
+        return;
+    }
+
+    read_flatpak_remote_list();
+    int installed_rc = run_cmd(
+        "flatpak list --app --columns=application,version,origin 2>/dev/null",
+        output, sizeof(output));
+    if (installed_rc == 0) {
+        FILE *installed = fmemopen(output, strlen(output), "r");
+        if (installed) {
+            parse_flatpak_applications(installed, "", PKG_STATE_INSTALLED, 1);
+            fclose(installed);
+        }
+    }
+
+    for (int i = 0; i < flatpak_remote_count; i++) {
+        char command[CMD_BUF_LEN];
+        snprintf(command, sizeof(command),
+                 "flatpak remote-ls --app --columns=application '%.159s' "
+                 "2>/dev/null", flatpak_remotes[i]);
+        if (run_cmd(command, output, sizeof(output)) != 0) continue;
+        FILE *remote_apps = fmemopen(output, strlen(output), "r");
+        if (remote_apps) {
+            parse_flatpak_applications(remote_apps, flatpak_remotes[i],
+                                       PKG_STATE_NOT_INSTALLED, 0);
+            fclose(remote_apps);
+        }
+    }
+    pthread_mutex_lock(&state_mutex);
+    snprintf(source_status, sizeof(source_status),
+             "Flatpak: %d remote(s)", flatpak_remote_count);
+    state_revision++;
+    pthread_mutex_unlock(&state_mutex);
+}
+
+static int valid_flatpak_url(const char *url) {
+    if (!url || !url[0] || strlen(url) >= 1024) return 0;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (!(isalnum(*p) || strchr(":/._-+?&=%@~", *p))) return 0;
+    }
+    return 1;
+}
+
+static int manage_flatpak_remote(int add, const char *name, const char *url) {
+    if (!valid_flatpak_token(name) || !flatpak_available) return -1;
+    char command[CMD_BUF_LEN];
+    if (add) {
+        if (!valid_flatpak_url(url)) return -1;
+        snprintf(command, sizeof(command),
+                 "flatpak remote-add --user --if-not-exists '%s' '%s' 2>&1",
+                 name, url);
+    } else {
+        snprintf(command, sizeof(command),
+                 "flatpak remote-delete --user '%s' 2>&1", name);
+    }
+    char output[CMD_BUF_LEN * 4];
+    int rc = run_cmd(command, output, sizeof(output));
+    if (rc == 0) {
+        printf("%s Flatpak remote %s\n", add ? "Added" : "Removed", name);
+    } else {
+        fprintf(stderr, "Flatpak remote operation failed: %.300s\n",
+                output[0] ? output : "command failed");
+    }
+    return rc;
+}
+
+static void save_source_setting(const char *home) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    char path[CONFIG_PATH_LEN], directory[CONFIG_PATH_LEN];
+    if (xdg && xdg[0] == '/') {
+        if (snprintf(directory, sizeof(directory), "%s/GnuChanSoftwareCenter",
+                     xdg) >= (int)sizeof(directory)) return;
+    } else {
+        if (snprintf(directory, sizeof(directory),
+                     "%s/.config/GnuChanSoftwareCenter", home) >=
+            (int)sizeof(directory)) return;
+    }
+    if (mkdir(directory, 0700) != 0 && errno != EEXIST) return;
+    if (snprintf(path, sizeof(path), "%s/GnuChanSoftwareCenter.conf",
+                 directory) >= (int)sizeof(path)) return;
+
+    char existing[CMD_BUF_LEN] = {0};
+    FILE *input = fopen(path, "r");
+    if (input) {
+        size_t used = 0;
+        char line[LINE_BUF_LEN];
+        while (fgets(line, sizeof(line), input) &&
+               used + strlen(line) < sizeof(existing)) {
+            if (strncmp(line, "Source", 6) == 0) continue;
+            size_t length = strlen(line);
+            memcpy(existing + used, line, length);
+            used += length;
+            existing[used] = '\0';
+        }
+        fclose(input);
+    }
+    FILE *output = fopen(path, "w");
+    if (!output) return;
+    fputs(existing, output);
+    fprintf(output, "Source = \"%s\"\n",
+            current_source == SOURCE_FLATPAK ? "flatpak" : "apt");
+    fclose(output);
+    chmod(path, 0600);
+}
+
+static int flatpak_remote_field(const char *remote, const char *application,
+                                const char *field, char *out,
+                                size_t out_size) {
+    if (!valid_flatpak_token(remote) || !valid_flatpak_token(application) ||
+        !(strcmp(field, "description") == 0 ||
+          strcmp(field, "version") == 0 ||
+          strcmp(field, "download-size") == 0)) return -1;
+    char command[CMD_BUF_LEN];
+    snprintf(command, sizeof(command),
+             "flatpak remote-ls --cached --columns=%s:full '%s' '%s' "
+             "2>/dev/null", field, remote, application);
+    char output[CMD_BUF_LEN * 2];
+    int rc = run_cmd(command, output, sizeof(output));
+    if (rc != 0) return rc;
+    char *value = output;
+    while (isspace((unsigned char)*value)) value++;
+    if (strncasecmp(value, field, strlen(field)) == 0) {
+        char *newline = strpbrk(value, "\r\n");
+        if (newline) value = newline + 1;
+    }
+    while (isspace((unsigned char)*value)) value++;
+    char *end = value + strlen(value);
+    while (end > value && isspace((unsigned char)end[-1])) *--end = '\0';
+    snprintf(out, out_size, "%s", value);
+    return 0;
+}
+
+static void *flatpak_details_worker(void *arg) {
+    char *identity = arg;
+    char application[MAX_NAME_LEN];
+    char remote[MAX_METADATA_LEN];
+    char *separator = strchr(identity, '\n');
+    if (!separator) {
+        free(identity);
+        return NULL;
+    }
+    *separator = '\0';
+    snprintf(application, sizeof(application), "%s", identity);
+    snprintf(remote, sizeof(remote), "%s", separator + 1);
+    free(identity);
+
+    char description[MAX_DESC_LEN] = {0};
+    char version[MAX_VERSION_LEN] = {0};
+    char download_size[64] = {0};
+    flatpak_remote_field(remote, application, "description", description,
+                         sizeof(description));
+    flatpak_remote_field(remote, application, "version", version,
+                         sizeof(version));
+    flatpak_remote_field(remote, application, "download-size", download_size,
+                         sizeof(download_size));
+
+    pthread_mutex_lock(&state_mutex);
+    Package *package = pkg_find(application);
+    if (current_source == SOURCE_FLATPAK && package &&
+        package->source == SOURCE_FLATPAK &&
+        strcmp(package->origin, remote) == 0) {
+        if (description[0]) {
+            snprintf(package->desc, sizeof(package->desc), "%s", description);
+        }
+        if (version[0]) {
+            snprintf(package->remote_version, sizeof(package->remote_version),
+                     "%s", version);
+            if (!package->version[0]) {
+                snprintf(package->version, sizeof(package->version), "%s",
+                         version);
+            }
+        }
+        if (download_size[0]) {
+            package->download_size_bytes = strtoul(download_size, NULL, 10);
+        }
+    }
+    details_loading = 0;
+    state_revision++;
+    pthread_mutex_unlock(&state_mutex);
+    return NULL;
+}
+
+static void request_package_details(Package *package) {
+    if (!package || package->source != SOURCE_FLATPAK ||
+        !package->origin[0] || details_loading) return;
+    char *identity = malloc(MAX_NAME_LEN + MAX_METADATA_LEN + 2);
+    if (!identity) return;
+    snprintf(identity, MAX_NAME_LEN + MAX_METADATA_LEN + 2, "%s\n%s",
+             package->name, package->origin);
+    pthread_mutex_lock(&state_mutex);
+    details_loading = 1;
+    pthread_mutex_unlock(&state_mutex);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, flatpak_details_worker, identity) == 0) {
+        pthread_detach(thread);
+    } else {
+        free(identity);
+        pthread_mutex_lock(&state_mutex);
+        details_loading = 0;
+        pthread_mutex_unlock(&state_mutex);
+    }
+}
+
+static void *source_load_worker(void *arg) {
+    const char *home = arg;
+    pthread_mutex_lock(&state_mutex);
+    pkg_free_all();
+    loading_packages = 1;
+    update_available = 0;
+    state_revision++;
+    pthread_mutex_unlock(&state_mutex);
+
+    if (current_source == SOURCE_FLATPAK) {
+        load_flatpak_packages();
+    } else {
+        load_installed_packages();
+        add_user_gnuchan_programs(home);
+        refresh_update_checks(home);
+    }
+
+    pthread_mutex_lock(&state_mutex);
+    loading_packages = 0;
+    busy = 0;
+    selected_index = -1;
+    scroll_offset = 0;
+    rebuild_visible_list();
+    state_revision++;
+    pthread_mutex_unlock(&state_mutex);
+    return NULL;
+}
+
+static void select_package_source(PackageSource source) {
+    if (busy || source == current_source) return;
+    current_source = source;
+    busy = 1;
+    save_source_setting(getenv("HOME") ? getenv("HOME") : "/root");
+    pthread_t thread;
+    int result = pthread_create(&thread, NULL, source_load_worker,
+                                (void *)(getenv("HOME") ? getenv("HOME") :
+                                                         "/root"));
+    if (result == 0) {
+        pthread_detach(thread);
+        return;
+    }
+    busy = 0;
+    set_status_fmt("Could not switch package source: %s", strerror(result));
 }
 
 static void load_installed_packages(void) {
@@ -1060,12 +1552,67 @@ static void check_github_versions(const char *home) {
 
 /* --- paket islemleri ----------------------------------------------------- */
 
+static void record_action(const char *action, const char *package, int success,
+                          int exit_code) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = "/root";
+    const char *xdg_state = getenv("XDG_STATE_HOME");
+    char state_dir[CONFIG_PATH_LEN];
+    if (xdg_state && xdg_state[0] == '/') {
+        snprintf(state_dir, sizeof(state_dir), "%s", xdg_state);
+    } else {
+        char local_dir[CONFIG_PATH_LEN];
+        if (snprintf(local_dir, sizeof(local_dir), "%s/.local", home) >=
+            (int)sizeof(local_dir)) return;
+        if (mkdir(local_dir, 0700) != 0 && errno != EEXIST) return;
+        size_t local_length = strlen(local_dir);
+        if (local_length + sizeof("/state") > sizeof(state_dir)) return;
+        memcpy(state_dir, local_dir, local_length);
+        memcpy(state_dir + local_length, "/state", sizeof("/state"));
+    }
+    if (mkdir(state_dir, 0700) != 0 && errno != EEXIST) return;
+
+    char history_dir[CONFIG_PATH_LEN];
+    if (snprintf(history_dir, sizeof(history_dir),
+                 "%s/GnuChanSoftwareCenter", state_dir) >=
+        (int)sizeof(history_dir)) return;
+    if (mkdir(history_dir, 0700) != 0 && errno != EEXIST) return;
+
+    char history_path[CONFIG_PATH_LEN];
+    if (snprintf(history_path, sizeof(history_path), "%s/history.log",
+                 history_dir) >= (int)sizeof(history_path)) return;
+    FILE *history = fopen(history_path, "a");
+    if (!history) return;
+    fchmod(fileno(history), 0600);
+    struct timespec now;
+    struct tm local_time;
+    char timestamp[32] = "unknown-time";
+    if (clock_gettime(CLOCK_REALTIME, &now) == 0 &&
+        localtime_r(&now.tv_sec, &local_time)) {
+        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S",
+                 &local_time);
+    }
+    fprintf(history, "%s\t%s\t%s\t%s\texit=%d\n", timestamp, action,
+            package && package[0] ? package : "-", success ? "success" : "failed",
+            exit_code);
+    fclose(history);
+}
+
 static int valid_package_name(const char *name) {
     if (!name || !(islower((unsigned char)name[0]) ||
                    isdigit((unsigned char)name[0]))) {
         return 0;
     }
+    int architecture_separator_seen = 0;
     for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if (*p == ':') {
+            if (architecture_separator_seen || p == (const unsigned char *)name ||
+                p[1] == '\0') {
+                return 0;
+            }
+            architecture_separator_seen = 1;
+            continue;
+        }
         if (!(islower(*p) || isdigit(*p) || *p == '+' || *p == '.' ||
               *p == '-')) {
             return 0;
@@ -1084,16 +1631,44 @@ static int do_install(const char *name) {
     const char *auth = require_authentication && getuid() != 0
                            ? "pkexec " : "";
     snprintf(cmd, sizeof(cmd),
-             "%sapt-get install -y --no-install-recommends --no-remove '%s' 2>&1",
+             "%sapt-get -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 install "
+             "-y --no-install-recommends --no-remove '%s' 2>&1",
              auth, name);
     char out[CMD_BUF_LEN * 4];
     int rc = run_cmd(cmd, out, sizeof(out));
     if (rc == 0) {
+        record_action("install", name, 1, rc);
         set_status_fmt(center_text("%s installed", "%s kuruldu"), name);
         return 0;
     }
+    record_action("install", name, 0, rc);
     set_status_fmt(center_text("%s could not be installed: %.200s",
                                "%s kurulamadi: %.200s"), name, out);
+    return -1;
+}
+
+static int do_upgrade_package(const char *name) {
+    if (!valid_package_name(name)) {
+        set_status(center_text("Refused an invalid package name",
+                               "Gecersiz paket adi reddedildi"));
+        return -1;
+    }
+    char cmd[CMD_BUF_LEN];
+    const char *auth = require_authentication && getuid() != 0
+                           ? "pkexec " : "";
+    snprintf(cmd, sizeof(cmd),
+             "%sapt-get -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 install "
+             "--only-upgrade -y --no-install-recommends '%s' 2>&1",
+             auth, name);
+    char out[CMD_BUF_LEN * 4];
+    int rc = run_cmd(cmd, out, sizeof(out));
+    record_action("upgrade", name, rc == 0, rc);
+    if (rc == 0) {
+        set_status_fmt(center_text("%s updated", "%s guncellendi"), name);
+        return 0;
+    }
+    set_status_fmt(center_text("%s could not be updated: %.200s",
+                               "%s guncellenemedi: %.200s"), name, out);
     return -1;
 }
 
@@ -1106,14 +1681,18 @@ static int do_remove(const char *name) {
     char cmd[CMD_BUF_LEN];
     const char *auth = require_authentication && getuid() != 0
                            ? "pkexec " : "";
-    snprintf(cmd, sizeof(cmd), "%sapt-get remove -y '%s' 2>&1",
+    snprintf(cmd, sizeof(cmd),
+             "%sapt-get -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 remove "
+             "-y '%s' 2>&1",
              auth, name);
     char out[CMD_BUF_LEN * 4];
     int rc = run_cmd(cmd, out, sizeof(out));
     if (rc == 0) {
+        record_action("remove", name, 1, rc);
         set_status_fmt(center_text("%s removed", "%s kaldirildi"), name);
         return 0;
     }
+    record_action("remove", name, 0, rc);
     set_status_fmt(center_text("%s could not be removed: %.200s",
                                "%s kaldirilamadi: %.200s"), name, out);
     return -1;
@@ -1123,9 +1702,14 @@ static int do_upgrade_all(void) {
     char cmd[CMD_BUF_LEN];
     const char *auth = require_authentication && getuid() != 0
                            ? "pkexec " : "";
-    snprintf(cmd, sizeof(cmd), "%sapt-get upgrade -y 2>&1", auth);
+    snprintf(cmd, sizeof(cmd),
+             "%s/bin/sh -c 'apt-get -o APT::Status-Fd=1 "
+             "-o Dpkg::Use-Pty=0 update -o Acquire::Retries=2 && "
+             "apt-get -o APT::Status-Fd=1 -o Dpkg::Use-Pty=0 upgrade -y' "
+             "2>&1", auth);
     char out[CMD_BUF_LEN * 4];
     int rc = run_cmd(cmd, out, sizeof(out));
+    record_action("upgrade-all", NULL, rc == 0, rc);
     if (rc == 0) {
         set_status(center_text("All updates installed",
                                "tum guncellemeler uygulandi"));
@@ -1195,6 +1779,186 @@ static int do_update_gnuchan_all(void) {
                                "GnuChan guncellemesi basarisiz (cikis %d): %.180s"),
                    rc, out);
     return -1;
+}
+
+static int do_flatpak_package_action(QueueAction action, const char *name,
+                                     const char *remote) {
+    if (!flatpak_available ||
+        (action != QUEUE_UPDATE_ALL && !valid_flatpak_token(name)) ||
+        (remote && remote[0] && !valid_flatpak_token(remote))) {
+        set_status(center_text("Flatpak is unavailable or the application ID is invalid",
+                               "Flatpak kullanilamiyor veya uygulama kimligi gecersiz"));
+        return -1;
+    }
+
+    char command[CMD_BUF_LEN];
+    if (action == QUEUE_INSTALL) {
+        if (!remote || !remote[0]) {
+            set_status(center_text("Choose an enabled Flatpak remote first",
+                                   "Once etkin bir Flatpak deposu secin"));
+            return -1;
+        }
+        snprintf(command, sizeof(command),
+                 "flatpak install --user --noninteractive -y '%s' '%s' 2>&1",
+                 remote, name);
+    } else if (action == QUEUE_REMOVE) {
+        snprintf(command, sizeof(command),
+                 "flatpak uninstall --user --noninteractive -y '%s' 2>&1",
+                 name);
+    } else if (action == QUEUE_UPDATE) {
+        snprintf(command, sizeof(command),
+                 "flatpak update --user --noninteractive -y '%s' 2>&1", name);
+    } else if (action == QUEUE_UPDATE_ALL) {
+        snprintf(command, sizeof(command),
+                 "flatpak update --user --noninteractive -y 2>&1");
+    } else {
+        return -1;
+    }
+
+    char output[CMD_BUF_LEN * 4];
+    int rc = run_cmd(command, output, sizeof(output));
+    record_action(action == QUEUE_INSTALL ? "flatpak-install" :
+                  action == QUEUE_REMOVE ? "flatpak-remove" :
+                  action == QUEUE_UPDATE_ALL ? "flatpak-update-all" :
+                                           "flatpak-update",
+                  name && name[0] ? name : NULL, rc == 0, rc);
+    if (rc != 0) {
+        set_status_fmt("Flatpak operation failed: %.300s",
+                       output[0] ? output : "command failed");
+    }
+    return rc;
+}
+
+static void execute_queued_action(QueueAction action, PackageSource source,
+                                  const char *name, const char *remote) {
+    if (source == SOURCE_FLATPAK) {
+        do_flatpak_package_action(action, name, remote);
+        return;
+    }
+    switch (action) {
+    case QUEUE_INSTALL: do_install(name); break;
+    case QUEUE_REMOVE: do_remove(name); break;
+    case QUEUE_UPDATE: do_upgrade_package(name); break;
+    case QUEUE_UPDATE_ALL: do_upgrade_all(); break;
+    case QUEUE_GNUCHAN_UPDATE: do_update_gnuchan_all(); break;
+    }
+}
+
+static void *queue_worker(void *arg) {
+    const char *home = arg;
+    for (;;) {
+        QueueAction action;
+        PackageSource source;
+        char name[MAX_NAME_LEN];
+        char remote[MAX_METADATA_LEN];
+        pthread_mutex_lock(&state_mutex);
+        if (queue_count == 0) {
+            progress_percent = -1;
+            snprintf(progress_status, sizeof(progress_status), "%s",
+                     center_text("Refreshing package state...",
+                                 "Paket durumu yenileniyor..."));
+            set_status(center_text("Queue complete; refreshing package state",
+                                   "Kuyruk tamamlandi; paket durumu yenileniyor"));
+            state_revision++;
+            pthread_mutex_unlock(&state_mutex);
+            break;
+        }
+        int index = queue_head;
+        queue_head = (queue_head + 1) % MAX_QUEUE_ITEMS;
+        queue_count--;
+        action = operation_queue[index];
+        source = operation_queue_source[index];
+        snprintf(name, sizeof(name), "%s", operation_queue_package[index]);
+        snprintf(remote, sizeof(remote), "%s", operation_queue_remote[index]);
+        progress_percent = -1;
+        progress_status[0] = '\0';
+        set_status_fmt(center_text("Queue: %d item(s) remaining",
+                                   "Kuyruk: %d oge kaldi"), queue_count);
+        state_revision++;
+        pthread_mutex_unlock(&state_mutex);
+
+        execute_queued_action(action, source, name, remote);
+        pthread_mutex_lock(&state_mutex);
+        queue_completed++;
+        state_revision++;
+        pthread_mutex_unlock(&state_mutex);
+    }
+
+    pthread_mutex_lock(&state_mutex);
+    pkg_free_all();
+    if (current_source == SOURCE_FLATPAK) {
+        loading_packages = 0;
+        pthread_mutex_unlock(&state_mutex);
+        load_flatpak_packages();
+    } else {
+        loading_packages = 1;
+        pthread_mutex_unlock(&state_mutex);
+        load_installed_packages();
+        add_user_gnuchan_programs(home);
+        refresh_update_checks(home);
+        pthread_mutex_lock(&state_mutex);
+        loading_packages = 0;
+        pthread_mutex_unlock(&state_mutex);
+    }
+    pthread_mutex_lock(&state_mutex);
+    rebuild_visible_list();
+    queue_worker_running = 0;
+    busy = 0;
+    progress_percent = -1;
+    progress_status[0] = '\0';
+    state_revision++;
+    pthread_mutex_unlock(&state_mutex);
+    return NULL;
+}
+
+static int enqueue_operation(QueueAction action, PackageSource source,
+                             const char *name, const char *remote) {
+    pthread_mutex_lock(&state_mutex);
+    if (queue_count >= MAX_QUEUE_ITEMS) {
+        set_status(center_text("Operation queue is full",
+                               "Islem kuyrugu dolu"));
+        pthread_mutex_unlock(&state_mutex);
+        return 0;
+    }
+    int index = (queue_head + queue_count) % MAX_QUEUE_ITEMS;
+    operation_queue[index] = action;
+    operation_queue_source[index] = source;
+    snprintf(operation_queue_package[index],
+             sizeof(operation_queue_package[index]), "%s", name ? name : "");
+    snprintf(operation_queue_remote[index],
+             sizeof(operation_queue_remote[index]), "%s", remote ? remote : "");
+    queue_count++;
+    queue_total++;
+    set_status_fmt(center_text("Added to queue (%d pending)",
+                               "Kuyruga eklendi (%d bekliyor)"), queue_count);
+    state_revision++;
+    pthread_mutex_unlock(&state_mutex);
+    return 1;
+}
+
+static void start_queue(void) {
+    pthread_mutex_lock(&state_mutex);
+    if (queue_count == 0 || queue_worker_running) {
+        pthread_mutex_unlock(&state_mutex);
+        return;
+    }
+    queue_worker_running = 1;
+    busy = 1;
+    queue_completed = 0;
+    state_revision++;
+    pthread_t thread;
+    int result = pthread_create(&thread, NULL, queue_worker,
+                                (void *)(getenv("HOME") ? getenv("HOME") :
+                                                         "/root"));
+    if (result == 0) {
+        pthread_detach(thread);
+        pthread_mutex_unlock(&state_mutex);
+        return;
+    }
+    queue_worker_running = 0;
+    busy = 0;
+    set_status_fmt("Could not start operation queue: %s", strerror(result));
+    pthread_mutex_unlock(&state_mutex);
 }
 
 /* --- UI cizim yardimcilari --------------------------------------------- */
@@ -1269,6 +2033,7 @@ static SidebarItem sidebar_items[] = {
     {"Science", "Bilim", VIEW_SCIENCE},
     {"Games", "Oyunlar", VIEW_GAMES},
     {"Browser", "Tarayicilar", VIEW_BROWSER},
+    {"Fonts", "Yazi Tipleri", VIEW_FONTS},
 };
 static int sidebar_count =
     (int)(sizeof(sidebar_items) / sizeof(sidebar_items[0]));
@@ -1285,9 +2050,11 @@ static int visible_len = 0;
 
 static int pkg_matches_search(const Package *p, const char *search) {
     if (!search || !search[0]) return 1;
-    char haystack[MAX_NAME_LEN + MAX_VERSION_LEN + MAX_DESC_LEN + 3];
-    snprintf(haystack, sizeof(haystack), "%s %s %s",
-             p->name, p->version, p->desc);
+    char haystack[MAX_NAME_LEN + 2 * MAX_VERSION_LEN + MAX_DESC_LEN +
+                  3 * MAX_METADATA_LEN + MAX_DEPENDS_LEN + 7];
+    snprintf(haystack, sizeof(haystack), "%s %s %s %s %s %s %s %s",
+             p->name, p->version, p->remote_version, p->desc,
+             p->maintainer, p->homepage, p->license, p->depends);
     for (char *c = haystack; *c; c++) *c = (char)tolower((unsigned char)*c);
     char needle[256];
     snprintf(needle, sizeof(needle), "%s", search);
@@ -1310,6 +2077,7 @@ static int view_matches(ViewId view, const Package *p) {
     case VIEW_SCIENCE: return p->category == CATEGORY_SCIENCE;
     case VIEW_GAMES: return p->category == CATEGORY_GAMES;
     case VIEW_BROWSER: return p->category == CATEGORY_BROWSER;
+    case VIEW_FONTS: return p->category == CATEGORY_FONTS;
     }
     return 0;
 }
@@ -1411,6 +2179,13 @@ static void draw_header(Display *dpy, Window win, GC gc) {
     }
     draw_text(dpy, win, gc, get_color(dpy, COL_TEXT), 14, HEADER_H / 2 + 6, title);
 
+    int source_x = source_selector_x();
+    fill_rect(dpy, win, gc, get_color(dpy, COL_BG), source_x, 10, 112, 24);
+    draw_rect(dpy, win, gc, get_color(dpy, COL_BORDER), source_x, 10, 112, 24);
+    draw_text(dpy, win, gc, get_color(dpy, COL_TEXT), source_x + 6, 28,
+              current_source == SOURCE_FLATPAK ? "Source: Flatpak" :
+                                                "Source: APT");
+
     int sx = WIN_WIDTH - 300;
     fill_rect(dpy, win, gc, get_color(dpy, COL_BG), sx, 10, 280, 24);
     draw_rect(dpy, win, gc,
@@ -1464,8 +2239,10 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
 
         /* durum noktasi */
         unsigned long dot_col = get_color(dpy, COL_TEXT_DIM);
-        if (p->state == PKG_STATE_INSTALLED) dot_col = get_color(dpy, COL_SUCCESS);
-        else if (p->has_update) dot_col = get_color(dpy, COL_UPDATE);
+        if (p->has_update) dot_col = get_color(dpy, COL_UPDATE);
+        else if (p->state == PKG_STATE_INSTALLED) {
+            dot_col = get_color(dpy, COL_SUCCESS);
+        }
         fill_rect(dpy, win, gc, dot_col, LIST_LEFT + 2, yy + 9, 6, 6);
 
         /* gnuchan isareti */
@@ -1476,7 +2253,8 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
 
         /* paket adi ve yerel versiyon */
         char label[512];
-        if (p->remote_version[0] && version_newer(p->remote_version, p->version)) {
+        if (p->has_update && p->remote_version[0] &&
+            strcmp(p->remote_version, p->version) != 0) {
             snprintf(label, sizeof(label), "%s  %s -> %s", p->name, p->version, p->remote_version);
             draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                       LIST_LEFT + (p->is_gnuchan ? 40 : 18), yy + 18, label);
@@ -1490,12 +2268,14 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
                       LIST_LEFT + (p->is_gnuchan ? 40 : 18), yy + 18, label);
         }
 
-        const char *state_label =
-            p->state == PKG_STATE_INSTALLED
-                ? center_text("Installed", "Yuklu")
-                : center_text("Available", "Mevcut");
+        const char *state_label = p->has_update
+            ? center_text("Update", "Guncelle")
+            : p->state == PKG_STATE_INSTALLED
+                  ? center_text("Installed", "Yuklu")
+                  : center_text("Available", "Mevcut");
         draw_text(dpy, win, gc,
-                  get_color(dpy, p->state == PKG_STATE_INSTALLED
+                  get_color(dpy, p->has_update ? COL_UPDATE
+                               : p->state == PKG_STATE_INSTALLED
                                      ? COL_SUCCESS : COL_TEXT_DIM),
                   LIST_RIGHT - 66, yy + 18, state_label);
         yy += ITEM_H;
@@ -1535,6 +2315,140 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
     }
 }
 
+static int bulk_update_button_x(int has_selected_package) {
+    return LIST_LEFT + (has_selected_package ? 216 : 108);
+}
+
+static int run_queue_button_x(int has_selected_package) {
+    return LIST_LEFT + (has_selected_package ? 108 : 0);
+}
+
+static int gnuchan_update_button_x(int has_selected_package) {
+    return bulk_update_button_x(has_selected_package) + 148;
+}
+
+static int source_selector_x(void) {
+    return WIN_WIDTH - 430;
+}
+
+static void draw_wrapped_text(Display *dpy, Window win, GC gc,
+                              unsigned long color, int x, int *y,
+                              const char *text, int max_rows) {
+    int max_chars = (LIST_RIGHT - LIST_LEFT) / 6;
+    if (max_chars < 10) max_chars = 10;
+    const char *cursor = text ? text : "";
+    int rows = 0;
+    while (*cursor && rows < max_rows) {
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        if (!*cursor) break;
+        size_t remaining = strcspn(cursor, "\r\n");
+        size_t length = remaining < (size_t)max_chars
+                            ? remaining : (size_t)max_chars;
+        if (length == (size_t)max_chars && cursor[length] &&
+            cursor[length] != ' ' && cursor[length] != '\t' &&
+            cursor[length] != '\n' && cursor[length] != '\r') {
+            size_t word_boundary = length;
+            while (word_boundary > 0 && cursor[word_boundary] != ' ' &&
+                   cursor[word_boundary] != '\t') word_boundary--;
+            if (word_boundary > 0) length = word_boundary;
+        }
+        char line[512];
+        if (length >= sizeof(line)) length = sizeof(line) - 1;
+        memcpy(line, cursor, length);
+        line[length] = '\0';
+        draw_text(dpy, win, gc, color, x, *y, line);
+        (*y) += 18;
+        rows++;
+        cursor += length;
+        if (*cursor == '\r' || *cursor == '\n') {
+            while (*cursor == '\r' || *cursor == '\n') cursor++;
+        }
+    }
+}
+
+static void draw_package_details(Display *dpy, Window win, GC gc) {
+    if (!detail_view || selected_index < 0 || selected_index >= visible_len) {
+        return;
+    }
+    Package *package = visible_list[selected_index].pkg;
+    fill_rect(dpy, win, gc, get_color(dpy, COL_BG), LIST_LEFT, LIST_TOP,
+              (unsigned int)(LIST_RIGHT - LIST_LEFT),
+              (unsigned int)(LIST_BOTTOM - LIST_TOP));
+    draw_rect(dpy, win, gc, get_color(dpy, COL_BORDER), LIST_LEFT, LIST_TOP,
+              (unsigned int)(LIST_RIGHT - LIST_LEFT),
+              (unsigned int)(LIST_BOTTOM - LIST_TOP));
+
+    int y = LIST_TOP + 24;
+    draw_text(dpy, win, gc, get_color(dpy, COL_TEXT), LIST_LEFT + 12, y,
+              package->name);
+    y += 22;
+    char line[512];
+    snprintf(line, sizeof(line), "%s: %s    %s: %s%s%s",
+             center_text("Source", "Kaynak"),
+             package->source == SOURCE_FLATPAK ? "Flatpak" : "APT",
+             center_text("Version", "Surum"),
+             package->version[0] ? package->version
+                                 : center_text("not provided", "belirtilmemis"),
+             package->has_update && package->remote_version[0] ? " -> " : "",
+             package->has_update ? package->remote_version : "");
+    draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT + 12, y,
+              line);
+    y += 22;
+    if (package->origin[0]) {
+        snprintf(line, sizeof(line), "Remote: %s", package->origin);
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT + 12,
+                  y, line);
+        y += 20;
+    }
+    snprintf(line, sizeof(line), "%s: %s    %s: %s",
+             center_text("Maintainer", "Bakimci"),
+             package->maintainer[0] ? package->maintainer
+                                    : center_text("not provided",
+                                                  "belirtilmemis"),
+             center_text("License", "Lisans"),
+             package->license[0] ? package->license
+                                 : center_text(
+                                       "not available in local package metadata",
+                                       "yerel paket ustverisinde yok"));
+    draw_wrapped_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                      LIST_LEFT + 12, &y, line, 2);
+    if (package->homepage[0]) {
+        snprintf(line, sizeof(line), "Homepage: %s", package->homepage);
+        draw_wrapped_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                          LIST_LEFT + 12, &y, line, 2);
+    }
+    if (package->installed_size_kb || package->download_size_bytes) {
+        snprintf(line, sizeof(line),
+                 "Installed size: %lu KB    Download size: %lu KB",
+                 package->installed_size_kb,
+                 (package->download_size_bytes + 1023) / 1024);
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT + 12,
+                  y, line);
+        y += 20;
+    }
+    snprintf(line, sizeof(line), "%s", center_text("Description",
+                                                   "Aciklama"));
+    draw_text(dpy, win, gc, get_color(dpy, COL_TEXT), LIST_LEFT + 12, y,
+              line);
+    y += 18;
+    draw_wrapped_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                      LIST_LEFT + 12, &y,
+                      package->desc[0] ? package->desc :
+                      center_text("Description is not supplied by this catalog",
+                                  "Bu katalogda aciklama bulunmuyor"),
+                      5);
+    snprintf(line, sizeof(line), "%s: %.490s",
+             center_text("Dependencies", "Bagimliliklar"),
+             package->depends[0] ? package->depends :
+                      center_text("not supplied", "belirtilmemis"));
+    draw_wrapped_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                      LIST_LEFT + 12, &y, line, 3);
+    draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+              LIST_LEFT + 12, LIST_BOTTOM - 8,
+              center_text("Press Escape or D to return to the package list",
+                          "Paket listesine donmek icin Escape veya D"));
+}
+
 static void draw_footer(Display *dpy, Window win, GC gc) {
     int fy = WIN_HEIGHT - FOOTER_H;
     fill_rect(dpy, win, gc, get_color(dpy, COL_FOOTER), 0, fy,
@@ -1551,40 +2465,42 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
     int bh = 24;
 
     if (sel_pkg) {
-        if (sel_pkg->state == PKG_STATE_INSTALLED) {
-            fill_rect(dpy, win, gc, get_color(dpy, COL_DANGER),
-                      bx, by, bw, bh);
-            draw_text(dpy, win, gc, get_color(dpy, 0xFFFFFFU),
-                      bx + 14, by + 18,
-                      center_text("Remove", "Kaldir"));
-        } else {
-            fill_rect(dpy, win, gc, get_color(dpy, COL_BUTTON),
-                      bx, by, bw, bh);
-            draw_text(dpy, win, gc, get_color(dpy, 0xFFFFFFU),
-                      bx + 20, by + 18,
-                      center_text("Install", "Yukle"));
-        }
-        bx += bw + 8;
-    }
-
-    int up_w = 140;
-    if (update_available) {
-        fill_rect(dpy, win, gc, get_color(dpy, COL_SUCCESS),
-                  bx, by, up_w, bh);
+        fill_rect(dpy, win, gc, get_color(dpy, COL_BUTTON),
+                  bx, by, bw, bh);
         draw_text(dpy, win, gc, get_color(dpy, 0xFFFFFFU),
-                  bx + 10, by + 18,
-                  center_text("Update all", "Tumunu Guncelle"));
-    } else {
-        fill_rect(dpy, win, gc, get_color(dpy, 0x392150U),
-                  bx, by, up_w, bh);
-        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
-                  bx + 10, by + 18,
-                  center_text("No updates", "Guncelleme Yok"));
+                  bx + 7, by + 18,
+                  center_text("Queue action", "Kuyruga ekle"));
     }
-    bx += up_w + 8;
 
+    bx = run_queue_button_x(sel_pkg != NULL);
+    fill_rect(dpy, win, gc,
+              get_color(dpy, queue_count ? COL_BUTTON : COL_SELECT),
+              bx, by, bw, bh);
+    char queue_label[64];
+    snprintf(queue_label, sizeof(queue_label),
+             center_text("Run queue (%d)", "Kuyrugu calistir (%d)"),
+             queue_count);
+    draw_text(dpy, win, gc, get_color(dpy, 0xFFFFFFU), bx + 5, by + 18,
+              queue_label);
+
+    bx = bulk_update_button_x(sel_pkg != NULL);
+    int up_w = 140;
+    fill_rect(dpy, win, gc, get_color(dpy, COL_SUCCESS),
+              bx, by, up_w, bh);
+    draw_text(dpy, win, gc, get_color(dpy, 0xFFFFFFU),
+              bx + 8, by + 18,
+              current_source == SOURCE_FLATPAK
+                  ? center_text("Update Flatpaks", "Flatpaklari guncelle")
+                  : center_text("Check & update", "Denetle ve guncelle"));
+
+    bx = gnuchan_update_button_x(sel_pkg != NULL);
     int gc_w = 140;
-    if (gnuchan_update_count > 0) {
+    if (current_source == SOURCE_FLATPAK) {
+        fill_rect(dpy, win, gc, get_color(dpy, COL_SELECT), bx, by, gc_w, bh);
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                  bx + 6, by + 18, center_text("Flatpak sources via CLI",
+                                                "Flatpak kaynaklari CLI"));
+    } else if (gnuchan_update_count > 0) {
         fill_rect(dpy, win, gc, get_color(dpy, COL_BUTTON),
                   bx, by, gc_w, bh);
         char lbl[64];
@@ -1630,6 +2546,87 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
                   center_text("GnuChan is up to date", "GnuChan Guncel"));
     }
 
+    if (queue_worker_running || queue_count > 0) {
+        char progress_line[320];
+        if (queue_worker_running) {
+            snprintf(progress_line, sizeof(progress_line),
+                     "%s  %s%d%%",
+                     progress_status[0] ? progress_status :
+                         center_text("Working...", "Calisiyor..."),
+                     progress_percent >= 0 ? "" : "",
+                     progress_percent >= 0 ? progress_percent : 0);
+            if (progress_percent < 0) {
+                snprintf(progress_line, sizeof(progress_line), "%s",
+                         progress_status[0] ? progress_status :
+                             center_text("Working...", "Calisiyor..."));
+            }
+        } else {
+            snprintf(progress_line, sizeof(progress_line),
+                     center_text("%d queued action(s) pending",
+                                 "%d islem kuyrukta bekliyor"), queue_count);
+        }
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT,
+                  fy + 43, progress_line);
+        fill_rect(dpy, win, gc, get_color(dpy, COL_SIDEBAR), LIST_LEFT,
+                  fy + 48, (unsigned int)(LIST_RIGHT - LIST_LEFT), 6);
+        int filled = progress_percent >= 0
+                         ? (LIST_RIGHT - LIST_LEFT) * progress_percent / 100
+                         : (LIST_RIGHT - LIST_LEFT) / 5;
+        if (filled > 0) {
+            fill_rect(dpy, win, gc, get_color(dpy, COL_BUTTON), LIST_LEFT,
+                      fy + 48, (unsigned int)filled, 6);
+        }
+    } else if (source_status[0]) {
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT,
+                  fy + 43, source_status);
+    }
+
+    if (sel_pkg && !detail_view) {
+        char detail[256];
+        if (sel_pkg->has_update && sel_pkg->remote_version[0]) {
+            snprintf(detail, sizeof(detail),
+                     "%.64s  %s%.32s -> %.32s", sel_pkg->name,
+                     center_text("Version: ", "Surum: "), sel_pkg->version,
+                     sel_pkg->remote_version);
+        } else {
+            snprintf(detail, sizeof(detail), "%.64s  %s%.32s", sel_pkg->name,
+                     center_text("Version: ", "Surum: "), sel_pkg->version);
+        }
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT),
+                  LIST_LEFT, fy + 61, detail);
+
+        snprintf(detail, sizeof(detail), "%.200s",
+                 sel_pkg->desc[0] ? sel_pkg->desc
+                                  : center_text("No description available",
+                                                "Aciklama mevcut degil"));
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                  LIST_LEFT, fy + 77, detail);
+
+        snprintf(detail, sizeof(detail), "%s%s%s",
+                 sel_pkg->maintainer[0]
+                     ? center_text("Maintainer: ", "Bakimci: ")
+                     : "",
+                 sel_pkg->maintainer,
+                 sel_pkg->homepage[0] ? "  " : "");
+        size_t used = strlen(detail);
+        if (sel_pkg->installed_size_kb || sel_pkg->download_size_bytes) {
+            int added = snprintf(detail + used, sizeof(detail) - used,
+                                 "%s%lu KB installed / %lu KB download",
+                                 used ? "  " : "",
+                                 sel_pkg->installed_size_kb,
+                                 (sel_pkg->download_size_bytes + 1023) / 1024);
+            if (added > 0 && (size_t)added < sizeof(detail) - used) {
+                used += (size_t)added;
+            }
+        }
+        if (sel_pkg->homepage[0] && used < sizeof(detail) - 1) {
+            snprintf(detail + used, sizeof(detail) - used, "%s%s",
+                     used ? "  " : "", sel_pkg->homepage);
+        }
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                  LIST_LEFT, fy + 93, detail);
+    }
+
     if (status_msg[0]) {
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                   LIST_LEFT, fy + FOOTER_H - 8, status_msg);
@@ -1652,6 +2649,7 @@ static void redraw(Display *dpy, Window win, GC gc) {
     draw_sidebar(dpy, back_buffer, gc);
     draw_header(dpy, back_buffer, gc);
     draw_package_list(dpy, back_buffer, gc);
+    draw_package_details(dpy, back_buffer, gc);
     draw_footer(dpy, back_buffer, gc);
     XCopyArea(dpy, back_buffer, win, gc, 0, 0, (unsigned int)WIN_WIDTH,
               (unsigned int)WIN_HEIGHT, 0, 0);
@@ -1687,7 +2685,37 @@ static void handle_keypress(Display *dpy, Window win, GC gc, XKeyEvent *ev) {
 
     if (busy) return;
 
+    if (ev->state & ControlMask) {
+        ViewId shortcut_view;
+        int has_view = 1;
+        if (ks == XK_f || ks == XK_F) {
+            search_focused = 1;
+            XSetInputFocus(dpy, win, RevertToParent, CurrentTime);
+            redraw(dpy, win, gc);
+            return;
+        } else if (ks == XK_i || ks == XK_I) {
+            shortcut_view = VIEW_INSTALLED;
+        } else if (ks == XK_u || ks == XK_U) {
+            shortcut_view = VIEW_UPDATES;
+        } else {
+            has_view = 0;
+        }
+        if (has_view) {
+            current_view = shortcut_view;
+            selected_index = -1;
+            scroll_offset = 0;
+            rebuild_visible_list();
+            redraw(dpy, win, gc);
+            return;
+        }
+    }
+
     if (ks == XK_Escape) {
+        if (detail_view) {
+            detail_view = 0;
+            redraw(dpy, win, gc);
+            return;
+        }
         search_text[0] = '\0';
         search_focused = 0;
         rebuild_visible_list();
@@ -1706,6 +2734,16 @@ static void handle_keypress(Display *dpy, Window win, GC gc, XKeyEvent *ev) {
         return;
     }
 
+    if (!search_focused && (ks == XK_d || ks == XK_D) &&
+        selected_index >= 0 && selected_index < visible_len) {
+        detail_view = !detail_view;
+        if (detail_view) {
+            request_package_details(visible_list[selected_index].pkg);
+        }
+        redraw(dpy, win, gc);
+        return;
+    }
+
     if (ks == XK_Return || ks == XK_KP_Enter) {
         if (search_focused) {
             search_focused = 0;
@@ -1715,15 +2753,11 @@ static void handle_keypress(Display *dpy, Window win, GC gc, XKeyEvent *ev) {
         if (loading_packages || checking_updates) return;
         if (selected_index >= 0 && selected_index < visible_len) {
             Package *p = visible_list[selected_index].pkg;
-            if (p->state == PKG_STATE_INSTALLED) {
-                do_remove(p->name);
-            } else {
-                do_install(p->name);
-            }
-            pkg_free_all();
-            load_installed_packages();
-            refresh_update_checks(getenv("HOME") ? getenv("HOME") : "/root");
-            rebuild_visible_list();
+            QueueAction action = p->state == PKG_STATE_INSTALLED
+                ? (p->has_update ? QUEUE_UPDATE : QUEUE_REMOVE)
+                : QUEUE_INSTALL;
+            enqueue_operation(action, p->source, p->name, p->origin);
+            start_queue();
             redraw(dpy, win, gc);
         }
         return;
@@ -1794,6 +2828,16 @@ static void handle_button(Display *dpy, Window win, GC gc, XButtonEvent *ev) {
         return;
     }
 
+    if (x >= source_selector_x() && x < source_selector_x() + 112 &&
+        y >= 10 && y < 34) {
+        detail_view = 0;
+        current_view = VIEW_ALL;
+        select_package_source(current_source == SOURCE_APT
+                                  ? SOURCE_FLATPAK : SOURCE_APT);
+        redraw(dpy, win, gc);
+        return;
+    }
+
     if (x >= WIN_WIDTH - 300 && x < WIN_WIDTH - 20 &&
         y >= 10 && y < 34) {
         search_focused = 1;
@@ -1850,47 +2894,34 @@ static void handle_button(Display *dpy, Window win, GC gc, XButtonEvent *ev) {
             ? visible_list[selected_index].pkg : NULL;
 
         if (sel_pkg && x >= LIST_LEFT && x < LIST_LEFT + 100) {
-            if (sel_pkg->state == PKG_STATE_INSTALLED) {
-                do_remove(sel_pkg->name);
-            } else {
-                do_install(sel_pkg->name);
-            }
-            pkg_free_all();
-            load_installed_packages();
-            refresh_update_checks(getenv("HOME") ? getenv("HOME") : "/root");
-            rebuild_visible_list();
+            QueueAction action = sel_pkg->state == PKG_STATE_INSTALLED
+                ? (sel_pkg->has_update ? QUEUE_UPDATE : QUEUE_REMOVE)
+                : QUEUE_INSTALL;
+            enqueue_operation(action, sel_pkg->source, sel_pkg->name,
+                              sel_pkg->origin);
             redraw(dpy, win, gc);
             return;
         }
 
-        int bx = LIST_LEFT + 108;
-        if (x >= bx && x < bx + 140 && update_available) {
-            busy = 1;
-            set_status(center_text("Installing all updates...",
-                                   "tum guncellemeler uygulaniyor..."));
-            redraw(dpy, win, gc);
-            do_upgrade_all();
-            busy = 0;
-            pkg_free_all();
-            load_installed_packages();
-            refresh_update_checks(getenv("HOME") ? getenv("HOME") : "/root");
-            rebuild_visible_list();
+        int queue_x = run_queue_button_x(sel_pkg != NULL);
+        if (x >= queue_x && x < queue_x + 100) {
+            start_queue();
             redraw(dpy, win, gc);
             return;
         }
 
-        bx += 148;
+        int bx = bulk_update_button_x(sel_pkg != NULL);
+        if (x >= bx && x < bx + 140) {
+            enqueue_operation(QUEUE_UPDATE_ALL, current_source, "", "");
+            start_queue();
+            redraw(dpy, win, gc);
+            return;
+        }
+
+        bx = gnuchan_update_button_x(sel_pkg != NULL);
         if (x >= bx && x < bx + 140 && gnuchan_update_count > 0) {
-            busy = 1;
-            set_status(center_text("Updating GnuChan programs...",
-                                   "GnuChan programlari guncelleniyor..."));
-            redraw(dpy, win, gc);
-            do_update_gnuchan_all();
-            busy = 0;
-            pkg_free_all();
-            load_installed_packages();
-            refresh_update_checks(getenv("HOME") ? getenv("HOME") : "/root");
-            rebuild_visible_list();
+            enqueue_operation(QUEUE_GNUCHAN_UPDATE, SOURCE_APT, "", "");
+            start_queue();
             redraw(dpy, win, gc);
             return;
         }
@@ -1912,11 +2943,15 @@ static void handle_signal(int signum) {
 
 static void *initial_load_worker(void *arg) {
     const char *home = arg;
-    load_installed_packages();
-    add_user_gnuchan_programs(home);
+    if (current_source == SOURCE_FLATPAK) {
+        load_flatpak_packages();
+    } else {
+        load_installed_packages();
+        add_user_gnuchan_programs(home);
+    }
 
     pthread_mutex_lock(&state_mutex);
-    checking_updates = check_updates_on_start;
+    checking_updates = current_source == SOURCE_APT && check_updates_on_start;
     if (!check_updates_on_start) {
         update_checks_disabled = 1;
         github_check_done = 1;
@@ -1933,7 +2968,9 @@ static void *initial_load_worker(void *arg) {
     state_revision++;
     pthread_mutex_unlock(&state_mutex);
 
-    refresh_update_checks(home);
+    if (current_source == SOURCE_APT) {
+        refresh_update_checks(home);
+    }
     return NULL;
 }
 
@@ -1948,12 +2985,52 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--help") == 0) {
             printf("%s\n", center_text(
                 "Usage: GnuChanSoftwareCenter [--version] [--help]\n"
+                "       --list-flatpak-remotes\n"
+                "       --add-flatpak-remote NAME URL\n"
+                "       --remove-flatpak-remote NAME\n"
                 "\nGnuchanOS package manager. Lists Debian packages, checks for\n"
                 "updates, and updates installed GnuChan programs.\n",
                 "Kullanim: GnuChanSoftwareCenter [--version] [--help]\n"
                 "\nGnuchanOS paket yoneticisi. Debian paketlerini listeler,\n"
                 "guncellemeleri denetler ve GnuChan programlarini gunceller.\n"));
             return 0;
+        }
+        if (strcmp(argv[i], "--list-flatpak-remotes") == 0) {
+            flatpak_available =
+                run_cmd("command -v flatpak >/dev/null 2>&1",
+                        (char[2]){0}, 2) == 0;
+            if (!flatpak_available || read_flatpak_remote_list() != 0) {
+                fprintf(stderr, "Flatpak CLI unavailable or remote listing failed\n");
+                return 1;
+            }
+            for (int remote = 0; remote < flatpak_remote_count; remote++) {
+                puts(flatpak_remotes[remote]);
+            }
+            return 0;
+        }
+        if (strcmp(argv[i], "--add-flatpak-remote") == 0) {
+            if (i + 2 >= argc || !valid_flatpak_token(argv[i + 1]) ||
+                !valid_flatpak_url(argv[i + 2])) {
+                fprintf(stderr, "Usage: %s --add-flatpak-remote NAME URL\n",
+                        argv[0]);
+                return 2;
+            }
+            flatpak_available =
+                run_cmd("command -v flatpak >/dev/null 2>&1",
+                        (char[2]){0}, 2) == 0;
+            return manage_flatpak_remote(1, argv[i + 1], argv[i + 2]) == 0
+                       ? 0 : 1;
+        }
+        if (strcmp(argv[i], "--remove-flatpak-remote") == 0) {
+            if (i + 1 >= argc || !valid_flatpak_token(argv[i + 1])) {
+                fprintf(stderr, "Usage: %s --remove-flatpak-remote NAME\n",
+                        argv[0]);
+                return 2;
+            }
+            flatpak_available =
+                run_cmd("command -v flatpak >/dev/null 2>&1",
+                        (char[2]){0}, 2) == 0;
+            return manage_flatpak_remote(0, argv[i + 1], NULL) == 0 ? 0 : 1;
         }
     }
 
