@@ -40,10 +40,12 @@ BIN_DIR = Path("/usr/local/bin")
 APPS_DIR = Path("/usr/share/applications")
 DESKTOP_FILE = APPS_DIR / "gnuchansoftwarecenter.desktop"
 
-CONFIG_SOURCE = ROOT / "GnuChanSoftwareCenter_config" / "GnuChanSoftwareCenter.conf"
+CONFIG_SOURCE = ROOT / "config" / "config.conf"
 CONFIG_DIR_NAME = "GnuChanSoftwareCenter"
 CONFIG_FILE_NAME = "GnuChanSoftwareCenter.conf"
 SETTINGS_FILE_NAME = "GnuChanSoftwareCenter.py"
+VERSION_SOURCE = ROOT.parent / "version.txt"
+VERSION_DIR = Path("/usr/local/share/gnuchanos/versions")
 
 SOURCES = (
     "gnuchan_lang.c",
@@ -191,7 +193,7 @@ def desktop_entry() -> str:
     return "\n".join([
         "[Desktop Entry]",
         "Type=Application",
-        "Name=GnuChanSoftwareCenter",
+        "Name=GnuChan Software Center",
         "Comment=GnuchanOS package manager",
         f"Exec={BIN_DIR / PROGRAM}",
         f"TryExec={BIN_DIR / PROGRAM}",
@@ -216,6 +218,7 @@ def invoking_user() -> tuple[Path, int, int] | None:
 
 def install(binary: Path) -> None:
     step("Installing")
+    version = read_source_version()
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     APPS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -232,7 +235,27 @@ def install(binary: Path) -> None:
     DESKTOP_FILE.chmod(0o644)
     detail(f"installed {DESKTOP_FILE}")
 
+    install_version_record(version)
     install_config()
+
+
+def read_source_version() -> str:
+    if not VERSION_SOURCE.is_file():
+        raise SystemExit(f"error: missing version file {VERSION_SOURCE}")
+    version = VERSION_SOURCE.read_text(encoding="utf-8").strip()
+    if re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", version) is None:
+        raise SystemExit(f"error: invalid version in {VERSION_SOURCE}: {version!r}")
+    return version
+
+
+def install_version_record(version: str) -> None:
+    VERSION_DIR.mkdir(parents=True, exist_ok=True)
+    target = VERSION_DIR / f"{PROGRAM}.txt"
+    temporary = VERSION_DIR / f".{PROGRAM}.txt.new"
+    temporary.write_text(version + "\n", encoding="utf-8")
+    temporary.chmod(0o644)
+    os.replace(temporary, target)
+    detail(f"recorded installed version {version}")
 
 
 def install_config() -> None:

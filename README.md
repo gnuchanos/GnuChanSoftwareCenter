@@ -1,8 +1,9 @@
 # GnuChanSoftwareCenter
 
 GnuChanSoftwareCenter is a Debian/X11 package browser and APT frontend. It
-lists packages present in the local APT catalog, searches package names,
-versions and descriptions, and filters by category, including **Fonts**.
+lists packages present in the local APT catalog, prioritizes desktop
+applications and games over libraries in the default view, and provides
+search and category filters, including **Fonts**.
 The Fonts view is populated from Debian package section/tag metadata; it is
 not a curated list, so it includes every font package available in the
 configured APT catalog.
@@ -33,6 +34,30 @@ no remote screenshot service. It does not provide a pause/cancel control for
 an active package operation, an independent connectivity indicator, or
 ratings/user reviews. Repository/source configuration for APT remains managed
 by Debian's APT tools.
+
+Category groups in the sidebar expand into scrollable subcategories, and the
+package list shows each package's description in a fixed-height, scrollable
+row. Graphics subcategories use Debian AppStream/Debtags metadata and recognize
+common image editors and 3D applications. Language packs and spelling
+dictionaries are grouped under Education > Languages.
+
+Package details show whether Debian metadata identifies an application as
+graphical, terminal-based, or a library/component. Games have separate
+categories for complete game packages, game data/add-ons, and game launchers
+(such as Lutris); a launcher is not classified as a playable game. Game entries
+that depend on separate game data are labeled accordingly, and APT installs
+declared dependencies with the game.
+
+The GnuChan program updater compares GitHub `version.txt` with the version
+recorded when that program was last installed. User configuration files are
+preserved and are not used as the installed-version source, so updating a
+program does not leave its displayed version stale. Only repositories with a
+valid `version.txt` are included in the GnuChan update check.
+
+GnuchanOS also ships a user-level systemd timer that checks Debian's refreshed
+APT catalog and sends a desktop notification when the available update set
+changes. The notification check does not install packages; updates remain
+under the user's control in the Software Center.
 
 Keyboard shortcuts: `Ctrl+F` focuses search, `Ctrl+I` opens Installed, and
 `Ctrl+U` opens Updates.

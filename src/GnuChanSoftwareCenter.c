@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -43,7 +44,7 @@
 
 #include "gnuchan_lang.h"
 
-#define GNUCHANSOFTWARECENTER_VERSION "0.3.0"
+#define GNUCHANSOFTWARECENTER_VERSION "0.5.0"
 
 /* --- boyutlar ------------------------------------------------------------ */
 
@@ -59,7 +60,7 @@ static int window_height = INITIAL_WIN_HEIGHT;
 #define SIDEBAR_W  220
 #define HEADER_H   44
 #define FOOTER_H   144
-#define ITEM_H     26
+#define ITEM_H     58
 #define LIST_TOP   (HEADER_H + 10)
 #define LIST_LEFT  (SIDEBAR_W + 10)
 #define LIST_RIGHT (WIN_WIDTH - 25)
@@ -78,6 +79,7 @@ static int window_height = INITIAL_WIN_HEIGHT;
 #define CMD_BUF_LEN 8192
 #define LINE_BUF_LEN 2048
 #define CONFIG_PATH_LEN 512
+#define GNUCHAN_VERSION_DIR "/usr/local/share/gnuchanos/versions"
 #define MAX_QUEUE_ITEMS 128
 #define MAX_FLATPAK_REMOTES 64
 
@@ -120,6 +122,52 @@ typedef enum PackageCategory {
     CATEGORY_OTHER,
 } PackageCategory;
 
+typedef enum PackageSubcategory {
+    SUBCATEGORY_NONE,
+    SUBCATEGORY_SYSTEM_ADMIN,
+    SUBCATEGORY_SYSTEM_BASE,
+    SUBCATEGORY_SYSTEM_KERNEL,
+    SUBCATEGORY_SYSTEM_TERMINAL,
+    SUBCATEGORY_SYSTEM_OTHER,
+    SUBCATEGORY_INTERNET_BROWSER,
+    SUBCATEGORY_INTERNET_EMAIL,
+    SUBCATEGORY_INTERNET_NETWORK,
+    SUBCATEGORY_INTERNET_OTHER,
+    SUBCATEGORY_GRAPHICS_3D,
+    SUBCATEGORY_GRAPHICS_PHOTO,
+    SUBCATEGORY_GRAPHICS_DRAWING,
+    SUBCATEGORY_GRAPHICS_OTHER,
+    SUBCATEGORY_MULTIMEDIA_AUDIO,
+    SUBCATEGORY_MULTIMEDIA_VIDEO,
+    SUBCATEGORY_MULTIMEDIA_OTHER,
+    SUBCATEGORY_DEVELOPMENT_LIBRARIES,
+    SUBCATEGORY_DEVELOPMENT_TOOLS,
+    SUBCATEGORY_DEVELOPMENT_OTHER,
+    SUBCATEGORY_EDUCATION_LANGUAGE,
+    SUBCATEGORY_EDUCATION_TEACHING,
+    SUBCATEGORY_EDUCATION_OTHER,
+    SUBCATEGORY_SCIENCE_MATH,
+    SUBCATEGORY_SCIENCE_RESEARCH,
+    SUBCATEGORY_GAMES_FULL,
+    SUBCATEGORY_GAMES_DATA,
+    SUBCATEGORY_GAMES_LAUNCHERS,
+} PackageSubcategory;
+
+typedef enum PackageKind {
+    PACKAGE_KIND_UNKNOWN,
+    PACKAGE_KIND_GRAPHICAL,
+    PACKAGE_KIND_TERMINAL,
+    PACKAGE_KIND_LIBRARY,
+} PackageKind;
+
+typedef enum GamePackageKind {
+    GAME_PACKAGE_NONE,
+    GAME_PACKAGE_FULL,
+    GAME_PACKAGE_DATA,
+    GAME_PACKAGE_NEEDS_DATA,
+    GAME_PACKAGE_LAUNCHER,
+} GamePackageKind;
+
 typedef enum PackageSource {
     SOURCE_APT,
     SOURCE_FLATPAK,
@@ -148,6 +196,9 @@ typedef struct Package {
     PackageSource source;
     PkgState state;
     PackageCategory category;
+    PackageSubcategory subcategory;
+    PackageKind kind;
+    GamePackageKind game_kind;
     int is_gnuchan;      /* 1: GnuChan programi */
     int has_update;      /* 1: guncelleme mevcut (apt veya github) */
     int apt_update;      /* 1: apt tarafinda guncelleme mevcut */
@@ -177,12 +228,39 @@ typedef enum ViewId {
     VIEW_GAMES,
     VIEW_BROWSER,
     VIEW_FONTS,
+    VIEW_SYSTEM_ADMIN,
+    VIEW_SYSTEM_BASE,
+    VIEW_SYSTEM_KERNEL,
+    VIEW_SYSTEM_TERMINAL,
+    VIEW_SYSTEM_OTHER,
+    VIEW_INTERNET_EMAIL,
+    VIEW_INTERNET_NETWORK,
+    VIEW_INTERNET_OTHER,
+    VIEW_GRAPHICS_3D,
+    VIEW_GRAPHICS_PHOTO,
+    VIEW_GRAPHICS_DRAWING,
+    VIEW_GRAPHICS_OTHER,
+    VIEW_MULTIMEDIA_AUDIO,
+    VIEW_MULTIMEDIA_VIDEO,
+    VIEW_MULTIMEDIA_OTHER,
+    VIEW_DEVELOPMENT_LIBRARIES,
+    VIEW_DEVELOPMENT_TOOLS,
+    VIEW_DEVELOPMENT_OTHER,
+    VIEW_EDUCATION_LANGUAGE,
+    VIEW_EDUCATION_TEACHING,
+    VIEW_EDUCATION_OTHER,
+    VIEW_SCIENCE_MATH,
+    VIEW_SCIENCE_RESEARCH,
+    VIEW_GAMES_FULL,
+    VIEW_GAMES_DATA,
+    VIEW_GAMES_LAUNCHERS,
 } ViewId;
 
 static ViewId current_view = VIEW_ALL;
 static char search_text[256] = {0};
 static int search_focused = 0;
 static int scroll_offset = 0;
+static int sidebar_scroll_offset = 0;
 static int scrollbar_dragging = 0;
 static int selected_index = -1;
 static char status_msg[512] = {0};
@@ -291,6 +369,11 @@ static GnuchanRepo gnuchan_repos[] = {
      .legacy_config_file = "config.py"},
     {.repo = "GnuChanDM", .program = "GnuChanDM", .config_dir = "GnuChanDM",
      .config_file = "GnuChanDM.conf", .legacy_config_file = "GnuChanDM.py"},
+    {.repo = "GnuChanGUI", .program = "GnuChanGUI"},
+    {.repo = "GnuChanSound", .program = "GnuChanSound"},
+    {.repo = "GnuChanSoundRecord", .program = "GnuChanSoundRecord"},
+    {.repo = "GnuChanFileManager", .program = "GnuChanFileManager"},
+    {.repo = "GCL", .program = "GCL"},
 };
 #define GNUCHAN_REPO_COUNT (sizeof(gnuchan_repos) / sizeof(gnuchan_repos[0]))
 
@@ -480,30 +563,46 @@ static void refresh_update_checks(const char *home) {
 
 /* --- versiyon karsilastirma ---------------------------------------------- */
 
-/* "0.1.0" -> 10000, "0.2.0" -> 20000, "1.10.3" -> 101003 */
-static int version_to_int(const char *v) {
-    int major = 0, minor = 0, patch = 0;
-    sscanf(v, "%d.%d.%d", &major, &minor, &patch);
-    return major * 1000000 + minor * 1000 + patch;
+static int parse_version(const char *version, unsigned long parts[3]) {
+    if (!version || !version[0]) return 0;
+    parts[0] = parts[1] = parts[2] = 0;
+    int count = 0;
+    const char *cursor = version;
+    while (*cursor) {
+        if (count == 3) return 0;
+        if (!isdigit((unsigned char)*cursor)) return 0;
+        errno = 0;
+        char *end = NULL;
+        unsigned long value = strtoul(cursor, &end, 10);
+        if (errno == ERANGE || end == cursor) return 0;
+        parts[count++] = value;
+        if (!*end) break;
+        if (*end != '.' || !end[1]) return 0;
+        cursor = end + 1;
+    }
+    return count >= 2;
 }
 
 static int version_newer(const char *a, const char *b) {
-    return version_to_int(a) > version_to_int(b);
+    unsigned long left[3], right[3];
+    if (!parse_version(a, left) || !parse_version(b, right)) return 0;
+    for (int i = 0; i < 3; i++) {
+        if (left[i] != right[i]) return left[i] > right[i];
+    }
+    return 0;
 }
 
 static int version_valid(const char *version) {
-    int major, minor, patch;
-    char extra;
+    unsigned long parts[3];
     return version && strlen(version) < MAX_VERSION_LEN &&
-           sscanf(version, "%d.%d.%d%c",
-                             &major, &minor, &patch, &extra) == 3 &&
-           major >= 0 && minor >= 0 && patch >= 0;
+           parse_version(version, parts);
 }
 
 /* --- config dosyasindan versiyon okuma ---------------------------------- */
 
 static int repo_config_path(const char *home, const GnuchanRepo *repo,
                             char *path, size_t path_size) {
+    if (!repo->config_dir[0] || !repo->config_file[0]) return 0;
     const char *xdg = getenv("XDG_CONFIG_HOME");
     const char *config_home = xdg && xdg[0] == '/'
                                   ? xdg : NULL;
@@ -521,6 +620,19 @@ static int repo_config_path(const char *home, const GnuchanRepo *repo,
         : snprintf(path, path_size, "%s/.config/%s/%s", home,
                    repo->config_dir, repo->legacy_config_file);
     return written >= 0 && (size_t)written < path_size;
+}
+
+static int repo_version_path_in(const GnuchanRepo *repo,
+                                const char *version_dir, char *path,
+                                size_t path_size) {
+    int written = snprintf(path, path_size, "%s/%s.txt",
+                           version_dir, repo->repo);
+    return written >= 0 && (size_t)written < path_size;
+}
+
+static int repo_version_path(const GnuchanRepo *repo, char *path,
+                             size_t path_size) {
+    return repo_version_path_in(repo, GNUCHAN_VERSION_DIR, path, path_size);
 }
 
 static void read_config_version(const char *home, const GnuchanRepo *repo,
@@ -566,6 +678,36 @@ static void read_config_version(const char *home, const GnuchanRepo *repo,
     if (out[0] == '\0') {
         snprintf(out, out_size, "0.0.0");
     }
+}
+
+static int read_version_file(const char *path, char *out, size_t out_size) {
+    FILE *version_file = fopen(path, "r");
+    if (!version_file) return 0;
+    char version[MAX_VERSION_LEN];
+    int valid = fgets(version, sizeof(version), version_file) != NULL;
+    fclose(version_file);
+    if (!valid) return 0;
+    version[strcspn(version, "\r\n \t")] = '\0';
+    if (!version_valid(version)) return 0;
+    snprintf(out, out_size, "%s", version);
+    return 1;
+}
+
+static void read_gnuchan_version_from(const char *home,
+                                      const GnuchanRepo *repo,
+                                      const char *version_dir,
+                                      char *out, size_t out_size) {
+    char path[CONFIG_PATH_LEN];
+    if (repo_version_path_in(repo, version_dir, path, sizeof(path)) &&
+        read_version_file(path, out, out_size)) {
+        return;
+    }
+    read_config_version(home, repo, out, out_size);
+}
+
+static void read_gnuchan_version(const char *home, const GnuchanRepo *repo,
+                                 char *out, size_t out_size) {
+    read_gnuchan_version_from(home, repo, GNUCHAN_VERSION_DIR, out, out_size);
 }
 
 /* --- paket veritabani ---------------------------------------------------- */
@@ -673,6 +815,7 @@ static PackageCategory category_for_section(const char *section) {
         return CATEGORY_INTERNET;
     }
     if (strncmp(section, "graphics", 8) == 0 ||
+        strncmp(section, "image", 5) == 0 ||
         strncmp(section, "x11", 3) == 0 ||
         strncmp(section, "gnome", 5) == 0 ||
         strncmp(section, "kde", 3) == 0) {
@@ -701,7 +844,8 @@ static PackageCategory category_for_section(const char *section) {
         strncmp(section, "editors", 7) == 0) {
         return CATEGORY_DEVELOPMENT;
     }
-    if (strncmp(section, "education", 9) == 0) {
+    if (strncmp(section, "education", 9) == 0 ||
+        strncmp(section, "localization", 12) == 0) {
         return CATEGORY_EDUCATION;
     }
     if (strncmp(section, "science", 7) == 0 ||
@@ -719,7 +863,6 @@ static PackageCategory category_for_section(const char *section) {
         strncmp(section, "otherosfs", 9) == 0 ||
         strncmp(section, "doc", 3) == 0 ||
         strncmp(section, "fonts", 5) == 0 ||
-        strncmp(section, "localization", 12) == 0 ||
         strncmp(section, "text", 4) == 0 ||
         strncmp(section, "misc", 4) == 0) {
         return CATEGORY_SYSTEM;
@@ -773,6 +916,189 @@ static int is_browser_package(const char *description, const char *section,
            text_contains_case_insensitive(description, "browser");
 }
 
+static int is_language_resource(const char *name, const char *description,
+                                const char *section, const char *tags) {
+    const char *base_section = strrchr(section, '/');
+    if (base_section) section = base_section + 1;
+    return strncmp(section, "localization", 12) == 0 ||
+           text_contains_case_insensitive(section, "language") ||
+           tag_list_contains(tags, "use::linguistics") ||
+           tag_list_contains(tags, "field::linguistics") ||
+           text_contains_case_insensitive(name, "aspell-") ||
+           text_contains_case_insensitive(name, "hunspell-") ||
+           text_contains_case_insensitive(name, "myspell-") ||
+           text_contains_case_insensitive(name, "hyphen-") ||
+           text_contains_case_insensitive(name, "dict-") ||
+           text_contains_case_insensitive(description, "spelling dictionary") ||
+           text_contains_case_insensitive(description, "spell-checking dictionary") ||
+           text_contains_case_insensitive(description, "language learning") ||
+           text_contains_case_insensitive(description, "language pack") ||
+           text_contains_case_insensitive(description, "translation files");
+}
+
+static int is_game_launcher_package(const char *name,
+                                   const char *description) {
+    static const char *const launcher_names[] = {
+        "bottles", "gamehub", "heroic", "lutris", "minigalaxy",
+        "playonlinux", "steam",
+    };
+    for (size_t i = 0;
+         i < sizeof(launcher_names) / sizeof(launcher_names[0]); i++) {
+        if (strcmp(name, launcher_names[i]) == 0) return 1;
+    }
+    return text_contains_case_insensitive(description, "game launcher") ||
+           text_contains_case_insensitive(description, "game management");
+}
+
+static PackageKind package_kind_for_metadata(const char *tags,
+                                             const char *description) {
+    if (tag_list_contains(tags, "role::shared-lib") ||
+        tag_list_contains(tags, "role::devel-lib")) {
+        return PACKAGE_KIND_LIBRARY;
+    }
+    if (tag_list_contains(tags, "interface::commandline") ||
+        tag_list_contains(tags, "interface::text-mode") ||
+        text_contains_case_insensitive(description, "command-line utility") ||
+        text_contains_case_insensitive(description, "command line tool")) {
+        return PACKAGE_KIND_TERMINAL;
+    }
+    if (tag_list_contains(tags, "interface::graphical") ||
+        tag_list_contains(tags, "interface::x11") ||
+        tag_list_contains(tags, "interface::gtk") ||
+        tag_list_contains(tags, "interface::qt") ||
+        tag_list_contains(tags, "interface::web") ||
+        tag_list_contains(tags, "interface::3d")) {
+        return PACKAGE_KIND_GRAPHICAL;
+    }
+    return PACKAGE_KIND_UNKNOWN;
+}
+
+static GamePackageKind game_package_kind(const char *name,
+                                         const char *description,
+                                         const char *depends,
+                                         const char *tags) {
+    if (is_game_launcher_package(name, description)) {
+        return GAME_PACKAGE_LAUNCHER;
+    }
+    size_t name_length = strlen(name);
+    if (tag_list_contains(tags, "role::data") ||
+        (name_length >= 5 &&
+         strcmp(name + name_length - 5, "-data") == 0) ||
+        (name_length >= 7 &&
+         strcmp(name + name_length - 7, "-assets") == 0) ||
+        text_contains_case_insensitive(description, "game data files") ||
+        text_contains_case_insensitive(description, "game assets") ||
+        text_contains_case_insensitive(description, "game content")) {
+        return GAME_PACKAGE_DATA;
+    }
+    if (text_contains_case_insensitive(description,
+                                        "data must be downloaded separately") ||
+        text_contains_case_insensitive(description,
+                                        "requires separate game data")) {
+        return GAME_PACKAGE_NEEDS_DATA;
+    }
+    if (text_contains_case_insensitive(depends, "-data") ||
+        text_contains_case_insensitive(depends, "-assets")) {
+        return GAME_PACKAGE_NEEDS_DATA;
+    }
+    return GAME_PACKAGE_FULL;
+}
+
+static PackageSubcategory subcategory_for_package(
+    const char *name, const char *description, const char *section,
+    const char *tags, const char *depends, PackageCategory category,
+    PackageKind kind) {
+    const char *base_section = strrchr(section, '/');
+    if (base_section) section = base_section + 1;
+    if (category == CATEGORY_SYSTEM) {
+        if (kind == PACKAGE_KIND_TERMINAL) return SUBCATEGORY_SYSTEM_TERMINAL;
+        if (strncmp(section, "admin", 5) == 0) return SUBCATEGORY_SYSTEM_ADMIN;
+        if (strncmp(section, "base", 4) == 0) return SUBCATEGORY_SYSTEM_BASE;
+        if (strncmp(section, "kernel", 6) == 0) return SUBCATEGORY_SYSTEM_KERNEL;
+        return SUBCATEGORY_SYSTEM_OTHER;
+    }
+    if (category == CATEGORY_BROWSER) return SUBCATEGORY_INTERNET_BROWSER;
+    if (category == CATEGORY_INTERNET) {
+        if (strncmp(section, "mail", 4) == 0) return SUBCATEGORY_INTERNET_EMAIL;
+        if (strncmp(section, "net", 3) == 0 ||
+            strncmp(section, "comm", 4) == 0 ||
+            strncmp(section, "news", 4) == 0 ||
+            strncmp(section, "hamradio", 8) == 0 ||
+            strncmp(section, "httpd", 5) == 0) {
+            return SUBCATEGORY_INTERNET_NETWORK;
+        }
+        return SUBCATEGORY_INTERNET_OTHER;
+    }
+    if (category == CATEGORY_GRAPHICS) {
+        if (text_contains_case_insensitive(section, "3d") ||
+            tag_list_contains(tags, "use::3dmodeling") ||
+            tag_list_contains(tags, "interface::3d")) {
+            return SUBCATEGORY_GRAPHICS_3D;
+        }
+        if (text_contains_case_insensitive(section, "photo") ||
+            text_contains_case_insensitive(description, "photo editor") ||
+            text_contains_case_insensitive(description, "image manipulation") ||
+            text_contains_case_insensitive(description, "image editor") ||
+            strcmp(name, "gimp") == 0) {
+            return SUBCATEGORY_GRAPHICS_PHOTO;
+        }
+        if (text_contains_case_insensitive(section, "draw") ||
+            text_contains_case_insensitive(description, "drawing program")) {
+            return SUBCATEGORY_GRAPHICS_DRAWING;
+        }
+        return SUBCATEGORY_GRAPHICS_OTHER;
+    }
+    if (category == CATEGORY_MULTIMEDIA) {
+        if (strncmp(section, "sound", 5) == 0) {
+            return SUBCATEGORY_MULTIMEDIA_AUDIO;
+        }
+        if (strncmp(section, "video", 5) == 0) {
+            return SUBCATEGORY_MULTIMEDIA_VIDEO;
+        }
+        return SUBCATEGORY_MULTIMEDIA_OTHER;
+    }
+    if (category == CATEGORY_DEVELOPMENT) {
+        if (kind == PACKAGE_KIND_LIBRARY ||
+            strncmp(section, "lib", 3) == 0) {
+            return SUBCATEGORY_DEVELOPMENT_LIBRARIES;
+        }
+        if (strncmp(section, "editors", 7) == 0 ||
+            strncmp(section, "devel", 5) == 0 ||
+            strncmp(section, "interpreters", 12) == 0) {
+            return SUBCATEGORY_DEVELOPMENT_TOOLS;
+        }
+        return SUBCATEGORY_DEVELOPMENT_OTHER;
+    }
+    if (category == CATEGORY_EDUCATION) {
+        if (is_language_resource(name, description, section, tags)) {
+            return SUBCATEGORY_EDUCATION_LANGUAGE;
+        }
+        if (text_contains_case_insensitive(section, "teaching") ||
+            text_contains_case_insensitive(tags, "use::teaching")) {
+            return SUBCATEGORY_EDUCATION_TEACHING;
+        }
+        return SUBCATEGORY_EDUCATION_OTHER;
+    }
+    if (category == CATEGORY_SCIENCE) {
+        if (strncmp(section, "math", 4) == 0 ||
+            text_contains_case_insensitive(tags, "field::mathematics")) {
+            return SUBCATEGORY_SCIENCE_MATH;
+        }
+        return SUBCATEGORY_SCIENCE_RESEARCH;
+    }
+    if (category == CATEGORY_GAMES) {
+        if (game_package_kind(name, description, depends, tags) ==
+            GAME_PACKAGE_LAUNCHER) {
+            return SUBCATEGORY_GAMES_LAUNCHERS;
+        }
+        return game_package_kind(name, description, depends, tags) ==
+                       GAME_PACKAGE_DATA
+                   ? SUBCATEGORY_GAMES_DATA
+                   : SUBCATEGORY_GAMES_FULL;
+    }
+    return SUBCATEGORY_NONE;
+}
+
 static void add_catalog_package(const char *name, const char *version,
                                 const char *description,
                                 const char *section, const char *tags,
@@ -786,13 +1112,28 @@ static void add_catalog_package(const char *name, const char *version,
         tag_list_contains(tags, "use::font")) {
         category = CATEGORY_FONTS;
     }
+    if (is_language_resource(name, description, section, tags)) {
+        category = CATEGORY_EDUCATION;
+    }
     if (is_browser_package(description, section, tags)) {
         category = CATEGORY_BROWSER;
     }
+    PackageKind kind = package_kind_for_metadata(tags, description);
+    if (kind == PACKAGE_KIND_UNKNOWN && category == CATEGORY_GRAPHICS) {
+        kind = PACKAGE_KIND_GRAPHICAL;
+    }
+    PackageSubcategory subcategory = subcategory_for_package(
+        name, description, section, tags, depends, category, kind);
+    GamePackageKind game_kind = category == CATEGORY_GAMES
+        ? game_package_kind(name, description, depends, tags)
+        : GAME_PACKAGE_NONE;
     pkg_add(name, version, description, PKG_STATE_NOT_INSTALLED, category,
             is_gnuchan_binary(name), 0, 0);
     Package *package = pkg_find(name);
     if (package) {
+        package->kind = kind;
+        package->subcategory = subcategory;
+        package->game_kind = game_kind;
         if (version && version[0]) {
             snprintf(package->remote_version, sizeof(package->remote_version),
                      "%s", version);
@@ -1389,12 +1730,24 @@ static void check_apt_updates(void) {
 
 static int repo_config_exists(const char *home, const GnuchanRepo *repo) {
     char path[CONFIG_PATH_LEN];
+    if (repo_version_path(repo, path, sizeof(path)) &&
+        access(path, R_OK) == 0) {
+        return 1;
+    }
     if (repo_config_path(home, repo, path, sizeof(path)) &&
         access(path, R_OK) == 0) {
         return 1;
     }
 
     char executable[CONFIG_PATH_LEN];
+    if (strcmp(repo->repo, "GCL") == 0) {
+        int written = snprintf(executable, sizeof(executable),
+                               "%s/.local/bin/gcl", home);
+        if (written > 0 && (size_t)written < sizeof(executable) &&
+            access(executable, X_OK) == 0) {
+            return 1;
+        }
+    }
     const char *fixed_dirs[] = {"/usr/local/bin", "/usr/bin", "/bin", NULL};
     for (size_t i = 0; fixed_dirs[i]; i++) {
         snprintf(executable, sizeof(executable), "%s/%s",
@@ -1428,8 +1781,8 @@ static void add_user_gnuchan_programs(const char *home) {
     for (size_t i = 0; i < GNUCHAN_REPO_COUNT; i++) {
         GnuchanRepo *repo = &gnuchan_repos[i];
         if (!repo_config_exists(home, repo)) continue;
-        read_config_version(home, repo, repo->local_version,
-                            sizeof(repo->local_version));
+        read_gnuchan_version(home, repo, repo->local_version,
+                             sizeof(repo->local_version));
         Package *pkg = pkg_find(repo->program);
         if (pkg) {
             pkg->state = PKG_STATE_INSTALLED;
@@ -1439,6 +1792,39 @@ static void add_user_gnuchan_programs(const char *home) {
         } else {
             pkg_add(repo->program, repo->local_version, "GnuChan program",
                     PKG_STATE_INSTALLED, CATEGORY_OTHER, 1, 0, 0);
+        }
+        Package *installed = pkg_find(repo->program);
+        if (installed) {
+            if (strcmp(repo->program, "GnuChanFetch") == 0 ||
+                strcmp(repo->program, "GnuChanTop") == 0) {
+                installed->category = CATEGORY_SYSTEM;
+                installed->subcategory = SUBCATEGORY_SYSTEM_TERMINAL;
+                installed->kind = PACKAGE_KIND_TERMINAL;
+            } else if (strcmp(repo->program, "GnuChanTerm") == 0) {
+                installed->category = CATEGORY_SYSTEM;
+                installed->subcategory = SUBCATEGORY_SYSTEM_TERMINAL;
+                installed->kind = PACKAGE_KIND_GRAPHICAL;
+            } else if (strcmp(repo->program, "GnuChanBrowser") == 0) {
+                installed->category = CATEGORY_BROWSER;
+                installed->subcategory = SUBCATEGORY_INTERNET_BROWSER;
+                installed->kind = PACKAGE_KIND_GRAPHICAL;
+            } else if (strcmp(repo->program, "GnuChanNetworkManager") == 0 ||
+                       strcmp(repo->program, "GnuChanWifi") == 0) {
+                installed->category = CATEGORY_INTERNET;
+                installed->subcategory = SUBCATEGORY_INTERNET_NETWORK;
+                installed->kind = PACKAGE_KIND_GRAPHICAL;
+            } else if (strcmp(repo->program, "GnuChanScreenShoot") == 0) {
+                installed->category = CATEGORY_GRAPHICS;
+                installed->subcategory = SUBCATEGORY_GRAPHICS_OTHER;
+                installed->kind = PACKAGE_KIND_GRAPHICAL;
+            } else if (strcmp(repo->program, "GnuChanSound") == 0 ||
+                       strcmp(repo->program, "GnuChanSoundRecord") == 0) {
+                installed->category = CATEGORY_MULTIMEDIA;
+                installed->subcategory = SUBCATEGORY_MULTIMEDIA_AUDIO;
+                installed->kind = PACKAGE_KIND_GRAPHICAL;
+            } else {
+                installed->kind = PACKAGE_KIND_GRAPHICAL;
+            }
         }
     }
     pthread_mutex_unlock(&state_mutex);
@@ -1461,8 +1847,8 @@ static void check_github_versions(const char *home) {
         }
         checked++;
 
-        read_config_version(home, r, r->local_version,
-                            sizeof(r->local_version));
+        read_gnuchan_version(home, r, r->local_version,
+                             sizeof(r->local_version));
 
         /* Uzak versiyonu GitHub'dan al */
         char url[512];
@@ -2017,24 +2403,52 @@ typedef struct SidebarItem {
     const char *label_en;
     const char *label_tr;
     ViewId view;
+    ViewId parent_view;
 } SidebarItem;
 
 static SidebarItem sidebar_items[] = {
-    {"All packages", "Tum Paketler", VIEW_ALL},
-    {"Installed", "Yuklenmisler", VIEW_INSTALLED},
-    {"Updates", "Guncellemeler", VIEW_UPDATES},
-    {"GnuChan programs", "GnuChan Programlari", VIEW_GNUCHAN},
-    {"System", "System", VIEW_SYSTEM},
-    {"Internet", "Internet", VIEW_INTERNET},
-    {"Graphics", "Graphics", VIEW_GRAPHICS},
-    {"Multimedia", "Multimedia", VIEW_MULTIMEDIA},
-    {"Development", "Development", VIEW_DEVELOPMENT},
-    {"Education", "Egitim", VIEW_EDUCATION},
-    {"Science", "Bilim", VIEW_SCIENCE},
-    {"Games", "Oyunlar", VIEW_GAMES},
-    {"Browser", "Tarayicilar", VIEW_BROWSER},
-    {"Fonts", "Yazi Tipleri", VIEW_FONTS},
+    {"All packages", "Tum Paketler", VIEW_ALL, VIEW_ALL},
+    {"Installed", "Yuklenmisler", VIEW_INSTALLED, VIEW_ALL},
+    {"Updates", "Guncellemeler", VIEW_UPDATES, VIEW_ALL},
+    {"GnuChan programs", "GnuChan Programlari", VIEW_GNUCHAN, VIEW_ALL},
+    {"System", "Sistem", VIEW_SYSTEM, VIEW_ALL},
+    {"Administration", "Yonetim", VIEW_SYSTEM_ADMIN, VIEW_SYSTEM},
+    {"Base system", "Temel sistem", VIEW_SYSTEM_BASE, VIEW_SYSTEM},
+    {"Kernel", "Cekirdek", VIEW_SYSTEM_KERNEL, VIEW_SYSTEM},
+    {"Terminal programs", "Terminal programlari", VIEW_SYSTEM_TERMINAL, VIEW_SYSTEM},
+    {"Other system tools", "Diger sistem araclari", VIEW_SYSTEM_OTHER, VIEW_SYSTEM},
+    {"Internet", "Internet", VIEW_INTERNET, VIEW_ALL},
+    {"Web browsers", "Web tarayicilari", VIEW_BROWSER, VIEW_INTERNET},
+    {"Email", "E-posta", VIEW_INTERNET_EMAIL, VIEW_INTERNET},
+    {"Network and communication", "Ag ve iletisim", VIEW_INTERNET_NETWORK, VIEW_INTERNET},
+    {"Other internet tools", "Diger internet araclari", VIEW_INTERNET_OTHER, VIEW_INTERNET},
+    {"Graphics", "Grafik", VIEW_GRAPHICS, VIEW_ALL},
+    {"3D", "3B", VIEW_GRAPHICS_3D, VIEW_GRAPHICS},
+    {"Photo editing", "Fotograf duzenleme", VIEW_GRAPHICS_PHOTO, VIEW_GRAPHICS},
+    {"Drawing", "Cizim", VIEW_GRAPHICS_DRAWING, VIEW_GRAPHICS},
+    {"Other graphics", "Diger grafik araclari", VIEW_GRAPHICS_OTHER, VIEW_GRAPHICS},
+    {"Multimedia", "Coklu ortam", VIEW_MULTIMEDIA, VIEW_ALL},
+    {"Audio", "Ses", VIEW_MULTIMEDIA_AUDIO, VIEW_MULTIMEDIA},
+    {"Video", "Video", VIEW_MULTIMEDIA_VIDEO, VIEW_MULTIMEDIA},
+    {"Other multimedia", "Diger coklu ortam", VIEW_MULTIMEDIA_OTHER, VIEW_MULTIMEDIA},
+    {"Development", "Gelistirme", VIEW_DEVELOPMENT, VIEW_ALL},
+    {"Libraries", "Kutuphaneler", VIEW_DEVELOPMENT_LIBRARIES, VIEW_DEVELOPMENT},
+    {"Development tools", "Gelistirme araclari", VIEW_DEVELOPMENT_TOOLS, VIEW_DEVELOPMENT},
+    {"Other development", "Diger gelistirme", VIEW_DEVELOPMENT_OTHER, VIEW_DEVELOPMENT},
+    {"Education", "Egitim", VIEW_EDUCATION, VIEW_ALL},
+    {"Languages", "Diller", VIEW_EDUCATION_LANGUAGE, VIEW_EDUCATION},
+    {"Teaching", "Ogretim", VIEW_EDUCATION_TEACHING, VIEW_EDUCATION},
+    {"Other education", "Diger egitim", VIEW_EDUCATION_OTHER, VIEW_EDUCATION},
+    {"Science", "Bilim", VIEW_SCIENCE, VIEW_ALL},
+    {"Mathematics", "Matematik", VIEW_SCIENCE_MATH, VIEW_SCIENCE},
+    {"Research", "Arastirma", VIEW_SCIENCE_RESEARCH, VIEW_SCIENCE},
+    {"Games", "Oyunlar", VIEW_GAMES, VIEW_ALL},
+    {"Full games", "Tam oyun paketleri", VIEW_GAMES_FULL, VIEW_GAMES},
+    {"Game data and add-ons", "Oyun verileri ve ek paketler", VIEW_GAMES_DATA, VIEW_GAMES},
+    {"Game launchers", "Oyun baslaticilari", VIEW_GAMES_LAUNCHERS, VIEW_GAMES},
+    {"Fonts", "Yazi tipleri", VIEW_FONTS, VIEW_ALL},
 };
+static ViewId expanded_category = VIEW_ALL;
 static int sidebar_count =
     (int)(sizeof(sidebar_items) / sizeof(sidebar_items[0]));
 
@@ -2051,10 +2465,38 @@ static int visible_len = 0;
 static int pkg_matches_search(const Package *p, const char *search) {
     if (!search || !search[0]) return 1;
     char haystack[MAX_NAME_LEN + 2 * MAX_VERSION_LEN + MAX_DESC_LEN +
-                  3 * MAX_METADATA_LEN + MAX_DEPENDS_LEN + 7];
-    snprintf(haystack, sizeof(haystack), "%s %s %s %s %s %s %s %s",
+                  3 * MAX_METADATA_LEN + MAX_DEPENDS_LEN + 320];
+    snprintf(haystack, sizeof(haystack), "%s %s %s %s %s %s %s %s %s %s",
              p->name, p->version, p->remote_version, p->desc,
-             p->maintainer, p->homepage, p->license, p->depends);
+             p->maintainer, p->homepage, p->license, p->depends,
+             center_text(p->kind == PACKAGE_KIND_TERMINAL
+                             ? "Terminal program"
+                             : p->kind == PACKAGE_KIND_GRAPHICAL
+                                   ? "Graphical application"
+                                   : p->kind == PACKAGE_KIND_LIBRARY
+                                         ? "Library" : "Interface unspecified",
+                         p->kind == PACKAGE_KIND_TERMINAL
+                             ? "Terminal programi"
+                             : p->kind == PACKAGE_KIND_GRAPHICAL
+                                   ? "Grafik uygulama"
+                                   : p->kind == PACKAGE_KIND_LIBRARY
+                                         ? "Kutuphane" : "Arayuz belirtilmemis"),
+             center_text(p->game_kind == GAME_PACKAGE_LAUNCHER
+                             ? "Game launcher"
+                             : p->game_kind == GAME_PACKAGE_DATA
+                             ? "Game data add-on"
+                             : p->game_kind == GAME_PACKAGE_NEEDS_DATA
+                                   ? "Requires separate game data"
+                                   : p->game_kind == GAME_PACKAGE_FULL
+                                         ? "Full game package" : "",
+                         p->game_kind == GAME_PACKAGE_LAUNCHER
+                             ? "Oyun baslaticisi"
+                             : p->game_kind == GAME_PACKAGE_DATA
+                             ? "Oyun verisi ek paketi"
+                             : p->game_kind == GAME_PACKAGE_NEEDS_DATA
+                                   ? "Ayrica oyun verisi gerektirir"
+                                   : p->game_kind == GAME_PACKAGE_FULL
+                                         ? "Tam oyun paketi" : ""));
     for (char *c = haystack; *c; c++) *c = (char)tolower((unsigned char)*c);
     char needle[256];
     snprintf(needle, sizeof(needle), "%s", search);
@@ -2069,7 +2511,9 @@ static int view_matches(ViewId view, const Package *p) {
     case VIEW_UPDATES: return p->has_update;
     case VIEW_GNUCHAN: return p->is_gnuchan;
     case VIEW_SYSTEM: return p->category == CATEGORY_SYSTEM;
-    case VIEW_INTERNET: return p->category == CATEGORY_INTERNET;
+    case VIEW_INTERNET:
+        return p->category == CATEGORY_INTERNET ||
+               p->category == CATEGORY_BROWSER;
     case VIEW_GRAPHICS: return p->category == CATEGORY_GRAPHICS;
     case VIEW_MULTIMEDIA: return p->category == CATEGORY_MULTIMEDIA;
     case VIEW_DEVELOPMENT: return p->category == CATEGORY_DEVELOPMENT;
@@ -2078,18 +2522,137 @@ static int view_matches(ViewId view, const Package *p) {
     case VIEW_GAMES: return p->category == CATEGORY_GAMES;
     case VIEW_BROWSER: return p->category == CATEGORY_BROWSER;
     case VIEW_FONTS: return p->category == CATEGORY_FONTS;
+    case VIEW_SYSTEM_ADMIN: return p->subcategory == SUBCATEGORY_SYSTEM_ADMIN;
+    case VIEW_SYSTEM_BASE: return p->subcategory == SUBCATEGORY_SYSTEM_BASE;
+    case VIEW_SYSTEM_KERNEL: return p->subcategory == SUBCATEGORY_SYSTEM_KERNEL;
+    case VIEW_SYSTEM_TERMINAL:
+        return p->subcategory == SUBCATEGORY_SYSTEM_TERMINAL;
+    case VIEW_SYSTEM_OTHER: return p->subcategory == SUBCATEGORY_SYSTEM_OTHER;
+    case VIEW_INTERNET_EMAIL:
+        return p->subcategory == SUBCATEGORY_INTERNET_EMAIL;
+    case VIEW_INTERNET_NETWORK:
+        return p->subcategory == SUBCATEGORY_INTERNET_NETWORK;
+    case VIEW_INTERNET_OTHER:
+        return p->subcategory == SUBCATEGORY_INTERNET_OTHER;
+    case VIEW_GRAPHICS_3D: return p->subcategory == SUBCATEGORY_GRAPHICS_3D;
+    case VIEW_GRAPHICS_PHOTO:
+        return p->subcategory == SUBCATEGORY_GRAPHICS_PHOTO;
+    case VIEW_GRAPHICS_DRAWING:
+        return p->subcategory == SUBCATEGORY_GRAPHICS_DRAWING;
+    case VIEW_GRAPHICS_OTHER:
+        return p->subcategory == SUBCATEGORY_GRAPHICS_OTHER;
+    case VIEW_MULTIMEDIA_AUDIO:
+        return p->subcategory == SUBCATEGORY_MULTIMEDIA_AUDIO;
+    case VIEW_MULTIMEDIA_VIDEO:
+        return p->subcategory == SUBCATEGORY_MULTIMEDIA_VIDEO;
+    case VIEW_MULTIMEDIA_OTHER:
+        return p->subcategory == SUBCATEGORY_MULTIMEDIA_OTHER;
+    case VIEW_DEVELOPMENT_LIBRARIES:
+        return p->subcategory == SUBCATEGORY_DEVELOPMENT_LIBRARIES;
+    case VIEW_DEVELOPMENT_TOOLS:
+        return p->subcategory == SUBCATEGORY_DEVELOPMENT_TOOLS;
+    case VIEW_DEVELOPMENT_OTHER:
+        return p->subcategory == SUBCATEGORY_DEVELOPMENT_OTHER;
+    case VIEW_EDUCATION_LANGUAGE:
+        return p->subcategory == SUBCATEGORY_EDUCATION_LANGUAGE;
+    case VIEW_EDUCATION_TEACHING:
+        return p->subcategory == SUBCATEGORY_EDUCATION_TEACHING;
+    case VIEW_EDUCATION_OTHER:
+        return p->subcategory == SUBCATEGORY_EDUCATION_OTHER;
+    case VIEW_SCIENCE_MATH:
+        return p->subcategory == SUBCATEGORY_SCIENCE_MATH;
+    case VIEW_SCIENCE_RESEARCH:
+        return p->subcategory == SUBCATEGORY_SCIENCE_RESEARCH;
+    case VIEW_GAMES_FULL: return p->game_kind == GAME_PACKAGE_FULL;
+    case VIEW_GAMES_DATA:
+        return p->game_kind == GAME_PACKAGE_DATA ||
+               p->game_kind == GAME_PACKAGE_NEEDS_DATA;
+    case VIEW_GAMES_LAUNCHERS:
+        return p->game_kind == GAME_PACKAGE_LAUNCHER;
+    }
+    return 0;
+}
+
+static int sidebar_item_visible(const SidebarItem *item) {
+    return item->parent_view == VIEW_ALL ||
+           item->parent_view == expanded_category;
+}
+
+static const SidebarItem *sidebar_item_at(int index) {
+    for (int i = 0, visible = 0; i < sidebar_count; i++) {
+        if (!sidebar_item_visible(&sidebar_items[i])) continue;
+        if (visible++ == index) return &sidebar_items[i];
+    }
+    return NULL;
+}
+
+static int sidebar_view_has_children(ViewId view) {
+    for (int i = 0; i < sidebar_count; i++) {
+        if (sidebar_items[i].parent_view == view) return 1;
     }
     return 0;
 }
 
 static int list_visible_rows(void) {
-    int rows = (LIST_BOTTOM - LIST_TOP) / ITEM_H + 1;
+    int rows = (LIST_BOTTOM - LIST_TOP) / ITEM_H;
     return rows < 1 ? 1 : rows;
+}
+
+static int sidebar_visible_rows(void) {
+    int rows = (LIST_BOTTOM - (HEADER_H + 16)) / 30;
+    return rows < 1 ? 1 : rows;
+}
+
+static int sidebar_item_count(void) {
+    int count = 0;
+    for (int i = 0; i < sidebar_count; i++) {
+        if (sidebar_item_visible(&sidebar_items[i])) count++;
+    }
+    return count;
+}
+
+static void ensure_sidebar_selection_visible(void) {
+    int selected = 0;
+    for (int i = 0; i < sidebar_count; i++) {
+        if (!sidebar_item_visible(&sidebar_items[i])) continue;
+        if (sidebar_items[i].view == current_view) break;
+        selected++;
+    }
+    if (selected < sidebar_scroll_offset) {
+        sidebar_scroll_offset = selected;
+    } else if (selected >= sidebar_scroll_offset + sidebar_visible_rows()) {
+        sidebar_scroll_offset = selected - sidebar_visible_rows() + 1;
+    }
+    int max_scroll = sidebar_item_count() - sidebar_visible_rows();
+    if (max_scroll < 0) max_scroll = 0;
+    if (sidebar_scroll_offset > max_scroll) sidebar_scroll_offset = max_scroll;
 }
 
 static int list_max_scroll(void) {
     int max_scroll = visible_len - list_visible_rows();
     return max_scroll > 0 ? max_scroll : 0;
+}
+
+static int package_store_priority(const Package *package) {
+    if (package->game_kind == GAME_PACKAGE_LAUNCHER ||
+        package->game_kind == GAME_PACKAGE_FULL ||
+        package->game_kind == GAME_PACKAGE_NEEDS_DATA ||
+        package->kind == PACKAGE_KIND_GRAPHICAL || package->is_gnuchan) {
+        return 0;
+    }
+    if (package->game_kind == GAME_PACKAGE_DATA) return 1;
+    if (package->kind == PACKAGE_KIND_LIBRARY) return 3;
+    if (package->kind == PACKAGE_KIND_TERMINAL) return 2;
+    return 1;
+}
+
+static int compare_visible_entries(const void *left, const void *right) {
+    const VisibleEntry *a = left;
+    const VisibleEntry *b = right;
+    int priority_a = package_store_priority(a->pkg);
+    int priority_b = package_store_priority(b->pkg);
+    if (priority_a != priority_b) return priority_a - priority_b;
+    return strcasecmp(a->pkg->name, b->pkg->name);
 }
 
 static void rebuild_visible_list(void) {
@@ -2101,6 +2664,8 @@ static void rebuild_visible_list(void) {
         visible_list[visible_len].index = visible_len;
         visible_len++;
     }
+    qsort(visible_list, (size_t)visible_len, sizeof(visible_list[0]),
+          compare_visible_entries);
     if (selected_index >= visible_len) selected_index = visible_len - 1;
     if (selected_index < 0 && visible_len > 0) selected_index = 0;
 
@@ -2125,33 +2690,51 @@ static void draw_sidebar(Display *dpy, Window win, GC gc) {
     draw_rect(dpy, win, gc, get_color(dpy, COL_BORDER),
               (unsigned int)SIDEBAR_W, 0, 1, (unsigned int)WIN_HEIGHT);
 
-    int yy = HEADER_H + 20;
-    for (int i = 0; i < sidebar_count; i++) {
-        int sel = (current_view == sidebar_items[i].view);
-        int item_h = 30;
+    int clip_y = HEADER_H + 16;
+    int clip_height = LIST_BOTTOM - clip_y;
+    if (clip_height < 0) clip_height = 0;
+    XRectangle clip = {
+        .x = 0, .y = (short)clip_y,
+        .width = SIDEBAR_W, .height = (unsigned short)clip_height,
+    };
+    XSetClipRectangles(dpy, gc, 0, 0, &clip, 1, Unsorted);
+    for (int visible_index = sidebar_scroll_offset;
+         visible_index < sidebar_scroll_offset + sidebar_visible_rows();
+         visible_index++) {
+        const SidebarItem *item = sidebar_item_at(visible_index);
+        if (!item) break;
+        int yy = clip_y + (visible_index - sidebar_scroll_offset) * 30 + 4;
+        int sel = (current_view == item->view);
+        const int item_h = 30;
         if (sel) {
             fill_rect(dpy, win, gc, get_color(dpy, COL_SELECT),
                       4, yy - 4, (unsigned int)(SIDEBAR_W - 8), (unsigned int)item_h);
         }
         draw_text(dpy, win, gc,
                   get_color(dpy, sel ? 0xFFFFFFU : COL_TEXT_DIM),
-                  14, yy + 14,
-                  center_text(sidebar_items[i].label_en,
-                              sidebar_items[i].label_tr));
+                  item->parent_view == VIEW_ALL ? 14 : 24,
+                  yy + 14,
+                  center_text(item->label_en, item->label_tr));
+        if (item->parent_view == VIEW_ALL &&
+            sidebar_view_has_children(item->view)) {
+            draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                      SIDEBAR_W - 20, yy + 14,
+                      expanded_category == item->view ? "-" : "+");
+        }
 
         /* hint */
         char hint[64] = {0};
-        if (sidebar_items[i].view == VIEW_UPDATES && update_available) {
+        if (item->view == VIEW_UPDATES && update_available) {
             snprintf(hint, sizeof(hint), "(%d)", update_available > 99 ? 99 : update_available);
-        } else if (sidebar_items[i].view == VIEW_GNUCHAN && gnuchan_update_count > 0) {
+        } else if (item->view == VIEW_GNUCHAN && gnuchan_update_count > 0) {
             snprintf(hint, sizeof(hint), "(%d)", gnuchan_update_count);
         }
         if (hint[0]) {
             draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                       SIDEBAR_W - 10 - (int)(strlen(hint) * 6), yy + 14, hint);
         }
-        yy += item_h;
     }
+    XSetClipMask(dpy, gc, None);
 
     char ver[64];
     snprintf(ver, sizeof(ver), "v%s", GNUCHANSOFTWARECENTER_VERSION);
@@ -2165,12 +2748,12 @@ static void draw_header(Display *dpy, Window win, GC gc) {
     draw_rect(dpy, win, gc, get_color(dpy, COL_BORDER),
               0, (unsigned int)HEADER_H, (unsigned int)WIN_WIDTH, 1);
 
-    const char *title = "GnuChanSoftwareCenter";
+    const char *title = "GnuChan Software Center";
     for (int i = 0; i < sidebar_count; i++) {
         if (current_view == sidebar_items[i].view) {
             static char view_title[96];
             snprintf(view_title, sizeof(view_title),
-                     "GnuChanSoftwareCenter - %s",
+                     "GnuChan Software Center - %s",
                      center_text(sidebar_items[i].label_en,
                                  sidebar_items[i].label_tr));
             title = view_title;
@@ -2211,6 +2794,36 @@ static void draw_header(Display *dpy, Window win, GC gc) {
     }
 }
 
+static void package_display_name(const Package *package, char *out,
+                                 size_t size) {
+    const char *name = package->name;
+    if (size == 0)
+        return;
+    if (!package->is_gnuchan || strncmp(name, "GnuChan", 7) != 0 ||
+        !name[7] || isspace((unsigned char)name[7])) {
+        snprintf(out, size, "%.*s", (int)(size - 1), name);
+        return;
+    }
+
+    int prefix_length = snprintf(out, size, "GnuChan ");
+    if (prefix_length < 0) {
+        out[0] = '\0';
+        return;
+    }
+    size_t written = (size_t)prefix_length < size
+                         ? (size_t)prefix_length : size - 1;
+    for (size_t i = 7; name[i] && written + 1 < size; i++) {
+        if (i > 7 && isupper((unsigned char)name[i]) &&
+            (islower((unsigned char)name[i - 1]) ||
+             (isupper((unsigned char)name[i - 1]) &&
+              islower((unsigned char)name[i + 1])))) {
+            out[written++] = ' ';
+        }
+        out[written++] = name[i];
+    }
+    out[written] = '\0';
+}
+
 static void draw_package_list(Display *dpy, Window win, GC gc) {
     if (loading_packages) {
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
@@ -2219,12 +2832,18 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
                               "Debian paket katalogu taraniyor..."));
         return;
     }
+    XRectangle clip = {
+        .x = (short)LIST_LEFT, .y = (short)LIST_TOP,
+        .width = (unsigned short)(LIST_RIGHT - LIST_LEFT),
+        .height = (unsigned short)(LIST_BOTTOM - LIST_TOP),
+    };
+    XSetClipRectangles(dpy, gc, 0, 0, &clip, 1, Unsorted);
     int yy = LIST_TOP - scroll_offset * ITEM_H;
 
     for (int i = 0; i < visible_len; i++) {
         Package *p = visible_list[i].pkg;
-        if (yy + ITEM_H < LIST_TOP) { yy += ITEM_H; continue; }
-        if (yy > LIST_BOTTOM) break;
+        if (yy + ITEM_H <= LIST_TOP) { yy += ITEM_H; continue; }
+        if (yy >= LIST_BOTTOM) break;
 
         int sel = (i == selected_index);
         if (sel) {
@@ -2243,7 +2862,7 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
         else if (p->state == PKG_STATE_INSTALLED) {
             dot_col = get_color(dpy, COL_SUCCESS);
         }
-        fill_rect(dpy, win, gc, dot_col, LIST_LEFT + 2, yy + 9, 6, 6);
+        fill_rect(dpy, win, gc, dot_col, LIST_LEFT + 2, yy + 10, 6, 6);
 
         /* gnuchan isareti */
         if (p->is_gnuchan) {
@@ -2252,20 +2871,58 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
         }
 
         /* paket adi ve yerel versiyon */
-        char label[512];
+        char display_name[160];
+        package_display_name(p, display_name, sizeof(display_name));
+        char label[160];
+        int text_x = LIST_LEFT + (p->is_gnuchan ? 40 : 18);
+        int label_right = LIST_RIGHT - (p->has_update ? 150 : 238);
+        int label_chars = (label_right - text_x) / 6;
+        if (label_chars < 8) label_chars = 8;
         if (p->has_update && p->remote_version[0] &&
             strcmp(p->remote_version, p->version) != 0) {
-            snprintf(label, sizeof(label), "%s  %s -> %s", p->name, p->version, p->remote_version);
+            int name_chars = label_chars - 30;
+            if (name_chars < 5) name_chars = 5;
+            if (name_chars > 58) name_chars = 58;
+            snprintf(label, sizeof(label), "%.*s  %.12s -> %.12s",
+                     name_chars, display_name, p->version, p->remote_version);
             draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
-                      LIST_LEFT + (p->is_gnuchan ? 40 : 18), yy + 18, label);
+                      text_x, yy + 21, label);
             /* guncelleme var isareti */
             draw_text(dpy, win, gc, get_color(dpy, COL_UPDATE),
-                      LIST_RIGHT - 145, yy + 18,
+                      LIST_RIGHT - 145, yy + 21,
                       center_text("UPDATE", "GUNCELLEME"));
         } else {
-            snprintf(label, sizeof(label), "%s  %s", p->name, p->version);
+            int name_chars = label_chars - 16;
+            if (name_chars < 5) name_chars = 5;
+            if (name_chars > 58) name_chars = 58;
+            snprintf(label, sizeof(label), "%.*s  %.14s",
+                     name_chars, display_name, p->version);
             draw_text(dpy, win, gc, get_color(dpy, COL_TEXT),
-                      LIST_LEFT + (p->is_gnuchan ? 40 : 18), yy + 18, label);
+                      text_x, yy + 21, label);
+        }
+
+        const char *badge = p->game_kind == GAME_PACKAGE_LAUNCHER
+            ? "LAUNCHER"
+            : p->game_kind == GAME_PACKAGE_DATA
+            ? "GAME DATA"
+            : p->game_kind == GAME_PACKAGE_NEEDS_DATA
+                  ? "NEEDS DATA"
+                  : p->game_kind == GAME_PACKAGE_FULL
+                        ? "GAME"
+                        : p->kind == PACKAGE_KIND_TERMINAL
+                              ? "TERMINAL"
+                              : p->kind == PACKAGE_KIND_GRAPHICAL
+                                    ? "DESKTOP"
+                                    : p->kind == PACKAGE_KIND_LIBRARY
+                                          ? "LIBRARY" : "";
+        if (badge[0]) {
+            draw_text(dpy, win, gc,
+                      get_color(dpy, p->game_kind == GAME_PACKAGE_LAUNCHER
+                                            ? COL_BUTTON
+                                            : p->game_kind == GAME_PACKAGE_DATA ||
+                                            p->game_kind == GAME_PACKAGE_NEEDS_DATA
+                                        ? COL_WARN : COL_TEXT_DIM),
+                      LIST_RIGHT - 230, yy + 21, badge);
         }
 
         const char *state_label = p->has_update
@@ -2277,9 +2934,25 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
                   get_color(dpy, p->has_update ? COL_UPDATE
                                : p->state == PKG_STATE_INSTALLED
                                      ? COL_SUCCESS : COL_TEXT_DIM),
-                  LIST_RIGHT - 66, yy + 18, state_label);
+                  LIST_RIGHT - 66, yy + 21, state_label);
+
+        int description_x = LIST_LEFT + (p->is_gnuchan ? 40 : 18);
+        int description_width = LIST_RIGHT - description_x - 20;
+        int description_chars = description_width / 6;
+        if (description_chars > 150) description_chars = 150;
+        if (description_chars < 1) description_chars = 1;
+        char description[160];
+        snprintf(description, sizeof(description), "%.*s", description_chars,
+                 p->desc[0] ? p->desc :
+                     center_text("No description available",
+                                 "Aciklama mevcut degil"));
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                  description_x, yy + 43, description);
+        draw_rect(dpy, win, gc, get_color(dpy, COL_BORDER), LIST_LEFT, yy,
+                  (unsigned int)(LIST_RIGHT - LIST_LEFT - 1), ITEM_H - 1);
         yy += ITEM_H;
     }
+    XSetClipMask(dpy, gc, None);
 
     int rows = list_visible_rows();
     int track_y = LIST_TOP;
@@ -2366,6 +3039,40 @@ static void draw_wrapped_text(Display *dpy, Window win, GC gc,
     }
 }
 
+static const char *package_kind_label(PackageKind kind) {
+    switch (kind) {
+    case PACKAGE_KIND_GRAPHICAL:
+        return center_text("Graphical application", "Grafik uygulama");
+    case PACKAGE_KIND_TERMINAL:
+        return center_text("Terminal program", "Terminal programi");
+    case PACKAGE_KIND_LIBRARY:
+        return center_text("Library / component", "Kutuphane / bilesen");
+    case PACKAGE_KIND_UNKNOWN:
+        return center_text("Interface not specified",
+                           "Arayuz tipi belirtilmemis");
+    }
+    return center_text("Interface not specified", "Arayuz tipi belirtilmemis");
+}
+
+static const char *game_package_label(GamePackageKind kind) {
+    switch (kind) {
+    case GAME_PACKAGE_LAUNCHER:
+        return center_text("Game launcher", "Oyun baslaticisi");
+    case GAME_PACKAGE_FULL:
+        return center_text("Game package; APT installs dependencies",
+                           "Oyun paketi; bagimliliklari APT kurar");
+    case GAME_PACKAGE_DATA:
+        return center_text("Game data/add-on; requires the game",
+                           "Oyun verisi/ek paket; oyun gerektirir");
+    case GAME_PACKAGE_NEEDS_DATA:
+        return center_text("Requires separate game data",
+                           "Ayrica oyun verisi gerektirir");
+    case GAME_PACKAGE_NONE:
+        break;
+    }
+    return "";
+}
+
 static void draw_package_details(Display *dpy, Window win, GC gc) {
     if (!detail_view || selected_index < 0 || selected_index >= visible_len) {
         return;
@@ -2394,6 +3101,20 @@ static void draw_package_details(Display *dpy, Window win, GC gc) {
     draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT + 12, y,
               line);
     y += 22;
+    snprintf(line, sizeof(line), "%s: %s",
+             center_text("Application type", "Uygulama turu"),
+             package_kind_label(package->kind));
+    draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT + 12, y,
+              line);
+    y += 20;
+    if (package->game_kind != GAME_PACKAGE_NONE) {
+        snprintf(line, sizeof(line), "%s: %s",
+                 center_text("Game contents", "Oyun icerigi"),
+                 game_package_label(package->game_kind));
+        draw_text(dpy, win, gc, get_color(dpy, COL_WARN), LIST_LEFT + 12, y,
+                  line);
+        y += 20;
+    }
     if (package->origin[0]) {
         snprintf(line, sizeof(line), "Remote: %s", package->origin);
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM), LIST_LEFT + 12,
@@ -2583,13 +3304,15 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
 
     if (sel_pkg && !detail_view) {
         char detail[256];
+        char display_name[160];
+        package_display_name(sel_pkg, display_name, sizeof(display_name));
         if (sel_pkg->has_update && sel_pkg->remote_version[0]) {
             snprintf(detail, sizeof(detail),
-                     "%.64s  %s%.32s -> %.32s", sel_pkg->name,
+                     "%.64s  %s%.32s -> %.32s", display_name,
                      center_text("Version: ", "Surum: "), sel_pkg->version,
                      sel_pkg->remote_version);
         } else {
-            snprintf(detail, sizeof(detail), "%.64s  %s%.32s", sel_pkg->name,
+            snprintf(detail, sizeof(detail), "%.64s  %s%.32s", display_name,
                      center_text("Version: ", "Surum: "), sel_pkg->version);
         }
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT),
@@ -2625,6 +3348,18 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
         }
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                   LIST_LEFT, fy + 93, detail);
+
+        snprintf(detail, sizeof(detail), "%s%s%s",
+                 center_text("Type: ", "Tur: "),
+                 package_kind_label(sel_pkg->kind),
+                 sel_pkg->game_kind != GAME_PACKAGE_NONE ? "  |  " : "");
+        if (sel_pkg->game_kind != GAME_PACKAGE_NONE) {
+            size_t used = strlen(detail);
+            snprintf(detail + used, sizeof(detail) - used, "%s",
+                     game_package_label(sel_pkg->game_kind));
+        }
+        draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
+                  LIST_LEFT, fy + 109, detail);
     }
 
     if (status_msg[0]) {
@@ -2772,7 +3507,7 @@ static void handle_keypress(Display *dpy, Window win, GC gc, XKeyEvent *ev) {
     }
     if (ks == XK_Down) {
         if (selected_index < visible_len - 1) selected_index++;
-        int item_visible = (LIST_BOTTOM - LIST_TOP) / ITEM_H + 1;
+        int item_visible = list_visible_rows();
         if (selected_index >= scroll_offset + item_visible)
             scroll_offset = selected_index - item_visible + 1;
         rebuild_visible_list();
@@ -2780,7 +3515,7 @@ static void handle_keypress(Display *dpy, Window win, GC gc, XKeyEvent *ev) {
         return;
     }
     if (ks == XK_Page_Up) {
-        int item_visible = (LIST_BOTTOM - LIST_TOP) / ITEM_H + 1;
+        int item_visible = list_visible_rows();
         selected_index -= item_visible;
         if (selected_index < 0) selected_index = 0;
         scroll_offset = selected_index;
@@ -2789,7 +3524,7 @@ static void handle_keypress(Display *dpy, Window win, GC gc, XKeyEvent *ev) {
         return;
     }
     if (ks == XK_Page_Down) {
-        int item_visible = (LIST_BOTTOM - LIST_TOP) / ITEM_H + 1;
+        int item_visible = list_visible_rows();
         selected_index += item_visible;
         if (selected_index >= visible_len) selected_index = visible_len - 1;
         scroll_offset = selected_index - item_visible + 1;
@@ -2817,7 +3552,20 @@ static void handle_button(Display *dpy, Window win, GC gc, XButtonEvent *ev) {
     int x = ev->x, y = ev->y;
 
     if ((ev->button == Button4 || ev->button == Button5) &&
-        y >= LIST_TOP && y <= LIST_BOTTOM &&
+        x < SIDEBAR_W && y >= HEADER_H + 16 && y < LIST_BOTTOM) {
+        int max_scroll = sidebar_item_count() - sidebar_visible_rows();
+        if (max_scroll < 0) max_scroll = 0;
+        sidebar_scroll_offset += ev->button == Button4 ? -2 : 2;
+        if (sidebar_scroll_offset < 0) sidebar_scroll_offset = 0;
+        if (sidebar_scroll_offset > max_scroll) {
+            sidebar_scroll_offset = max_scroll;
+        }
+        redraw(dpy, win, gc);
+        return;
+    }
+
+    if ((ev->button == Button4 || ev->button == Button5) &&
+        y >= LIST_TOP && y < LIST_BOTTOM &&
         x >= LIST_LEFT && x <= SCROLLBAR_X + SCROLLBAR_W) {
         int max_scroll = list_max_scroll();
         scroll_offset += ev->button == Button4 ? -3 : 3;
@@ -2851,24 +3599,27 @@ static void handle_button(Display *dpy, Window win, GC gc, XButtonEvent *ev) {
         redraw(dpy, win, gc);
     }
 
-    if (x < SIDEBAR_W && y > HEADER_H) {
-        int yy = HEADER_H + 20;
-        for (int i = 0; i < sidebar_count; i++) {
-            if (y >= yy - 4 && y < yy - 4 + 30) {
-                current_view = sidebar_items[i].view;
-                selected_index = -1;
-                scroll_offset = 0;
-                rebuild_visible_list();
-                redraw(dpy, win, gc);
-                return;
+    if (x < SIDEBAR_W && y >= HEADER_H + 16 && y < LIST_BOTTOM) {
+        int index = sidebar_scroll_offset + (y - (HEADER_H + 16)) / 30;
+        const SidebarItem *item = sidebar_item_at(index);
+        if (item) {
+            current_view = item->view;
+            if (item->parent_view == VIEW_ALL &&
+                sidebar_view_has_children(item->view)) {
+                expanded_category = expanded_category == item->view
+                                        ? VIEW_ALL : item->view;
             }
-            yy += 30;
+            ensure_sidebar_selection_visible();
+            selected_index = -1;
+            scroll_offset = 0;
+            rebuild_visible_list();
+            redraw(dpy, win, gc);
         }
         return;
     }
 
     if (x >= SCROLLBAR_X && x < SCROLLBAR_X + SCROLLBAR_W &&
-        y >= LIST_TOP && y <= LIST_BOTTOM && visible_len > list_visible_rows()) {
+        y >= LIST_TOP && y < LIST_BOTTOM && visible_len > list_visible_rows()) {
         set_scroll_from_pointer(y);
         scrollbar_dragging = 1;
         redraw(dpy, win, gc);
@@ -2876,7 +3627,7 @@ static void handle_button(Display *dpy, Window win, GC gc, XButtonEvent *ev) {
     }
 
     if (x >= LIST_LEFT && x < LIST_RIGHT &&
-        y >= LIST_TOP && y <= LIST_BOTTOM) {
+        y >= LIST_TOP && y < LIST_BOTTOM) {
         int rel_y = y - LIST_TOP + scroll_offset * ITEM_H;
         int idx = rel_y / ITEM_H;
         if (idx >= 0 && idx < visible_len) {
@@ -3067,14 +3818,14 @@ int main(int argc, char **argv) {
                                      get_color(dpy, COL_BG));
     XSizeHints size_hints = {0};
     size_hints.flags = PMinSize;
-    size_hints.min_width = 720;
+    size_hints.min_width = 760;
     size_hints.min_height = 480;
     XSetWMNormalHints(dpy, win, &size_hints);
     XSelectInput(dpy, win,
                  ExposureMask | KeyPressMask | ButtonPressMask |
                  ButtonReleaseMask | PointerMotionMask | StructureNotifyMask);
     XMapWindow(dpy, win);
-    XStoreName(dpy, win, "GnuChanSoftwareCenter");
+    XStoreName(dpy, win, "GnuChan Software Center");
     XFlush(dpy);
 
     /* Wait for the first Expose event so the initial loading screen is visible. */
