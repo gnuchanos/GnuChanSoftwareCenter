@@ -85,20 +85,93 @@ static int window_height = INITIAL_WIN_HEIGHT;
 
 /* --- renkler ------------------------------------------------------------- */
 
-#define COL_BG        0x160D20U
-#define COL_SIDEBAR   0x21102FU
-#define COL_HEADER    0x241433U
-#define COL_FOOTER    0x241433U
-#define COL_TEXT      0xF5EAFFU
-#define COL_TEXT_DIM  0xB9A2C9U
-#define COL_BORDER    0x513768U
-#define COL_SELECT    0x392150U
-#define COL_BUTTON    0x8B5CB8U
-#define COL_BUTTON_H  0xA572D1U
-#define COL_DANGER    0x75478FU
-#define COL_SUCCESS   0x8B5CB8U
-#define COL_WARN      0xB78ED6U
-#define COL_UPDATE    0xA855F7U
+static unsigned long COL_BG        = 0x1A0B2EU;
+static unsigned long COL_SIDEBAR   = 0x241033U;
+static unsigned long COL_HEADER    = 0x241033U;
+static unsigned long COL_FOOTER    = 0x241033U;
+static unsigned long COL_TEXT      = 0xE0C3FCU;
+static unsigned long COL_TEXT_DIM  = 0x9D7BBAU;
+static unsigned long COL_BORDER    = 0x7B2CBFU;
+static unsigned long COL_SELECT    = 0x32143FU;
+static unsigned long COL_BUTTON    = 0x7B2CBFU;
+static unsigned long COL_BUTTON_H  = 0xC77DFFU;
+static unsigned long COL_SUCCESS   = 0x9ECE6AU;
+static unsigned long COL_WARN      = 0xFF9E64U;
+static unsigned long COL_UPDATE    = 0xC77DFFU;
+static unsigned long COL_ROW_ALT   = 0x20112EU;
+static unsigned long COL_BTN_DISABLED = 0x392150U;
+
+static unsigned long parse_hex_color_ul(const char *s, unsigned long fallback) {
+    if (!s) return fallback;
+    while (*s == ' ' || *s == '\t' || *s == '"') s++;
+    if (*s == '#') s++;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 16);
+    if (end == s) return fallback;
+    return v & 0xFFFFFFU;
+}
+
+static void load_theme_config(void) {
+    const char *home = getenv("HOME");
+    char path[1024];
+    if (home) {
+        snprintf(path, sizeof(path), "%s/.config/GnuChanSoftwareCenter/GnuChanSoftwareCenter.conf", home);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                char *eq = strchr(line, '=');
+                if (!eq) continue;
+                *eq = '\0';
+                char *k = line, *v = eq + 1;
+                while (*k == ' ' || *k == '\t') k++;
+                char *ke = k + strlen(k);
+                while (ke > k && (ke[-1]==' '||ke[-1]=='\t'||ke[-1]=='\r'||ke[-1]=='\n')) *--ke='\0';
+                while (*v == ' ' || *v == '\t') v++;
+                char *ve = v + strlen(v);
+                while (ve > v && (ve[-1]==' '||ve[-1]=='\t'||ve[-1]=='\r'||ve[-1]=='\n'||ve[-1]=='"')) *--ve='\0';
+                if (*v == '"') v++;
+                if (strcmp(k,"Background")==0) COL_BG = parse_hex_color_ul(v, COL_BG);
+                else if (strcmp(k,"Sidebar")==0) COL_SIDEBAR = parse_hex_color_ul(v, COL_SIDEBAR);
+                else if (strcmp(k,"Header")==0) COL_HEADER = parse_hex_color_ul(v, COL_HEADER);
+                else if (strcmp(k,"Footer")==0) COL_FOOTER = parse_hex_color_ul(v, COL_FOOTER);
+                else if (strcmp(k,"Text")==0) COL_TEXT = parse_hex_color_ul(v, COL_TEXT);
+                else if (strcmp(k,"TextDim")==0) COL_TEXT_DIM = parse_hex_color_ul(v, COL_TEXT_DIM);
+                else if (strcmp(k,"Border")==0) COL_BORDER = parse_hex_color_ul(v, COL_BORDER);
+                else if (strcmp(k,"Selection")==0) COL_SELECT = parse_hex_color_ul(v, COL_SELECT);
+                else if (strcmp(k,"Button")==0) COL_BUTTON = parse_hex_color_ul(v, COL_BUTTON);
+                else if (strcmp(k,"ButtonHover")==0) COL_BUTTON_H = parse_hex_color_ul(v, COL_BUTTON_H);
+                else if (strcmp(k,"Accent")==0) COL_UPDATE = parse_hex_color_ul(v, COL_UPDATE);
+                else if (strcmp(k,"RowAlt")==0) COL_ROW_ALT = parse_hex_color_ul(v, COL_ROW_ALT);
+                else if (strcmp(k,"ButtonDisabled")==0) COL_BTN_DISABLED = parse_hex_color_ul(v, COL_BTN_DISABLED);
+            }
+            fclose(f);
+        }
+    }
+    /* Centralized GnuChanSettings ThemeColor override */
+    {
+        typedef struct { const char *name; unsigned long bg,side,head,foot,text,dim,border,sel,btn,btnh,accent,row_alt,btn_disabled; } P;
+        static const P presets[] = {
+            {"Purple",0x1a0b2e,0x140826,0x241033,0x140826,0xe0c3fc,0x9d7bba,0x7b2cbf,0x32143f,0x241033,0x32143f,0xc77dff,0x20112e,0x392150},
+            {"Black", 0x101010,0x0a0a0a,0x202020,0x0a0a0a,0xf5f5f5,0xb8b8b8,0x666666,0x383838,0x202020,0x383838,0xc4c4c4,0x181818,0x2a2a2a},
+            {"White", 0xffffff,0xf0f0f0,0xe8e8e8,0xf0f0f0,0x171717,0x5a5a5a,0x666666,0xd4d4d4,0xe8e8e8,0xd4d4d4,0x414141,0xf7f7f7,0xdcdcdc},
+            {"Gray",  0x101010,0x0a0a0a,0x202020,0x0a0a0a,0xf5f5f5,0xb8b8b8,0x666666,0x383838,0x202020,0x383838,0xa0a0a0,0x181818,0x2a2a2a},
+            {"Blue",  0x161e27,0x111923,0x27323f,0x111923,0xebf0f5,0xa4b4c6,0x5e82aa,0x40566f,0x27323f,0x40566f,0x55a5ff,0x1c2632,0x33465c},
+            {"Green", 0x17231a,0x121d15,0x28382c,0x121d15,0xebf2ed,0xa5bdab,0x61966f,0x41634a,0x28382c,0x41634a,0x5bd27a,0x1d2c21,0x35513d},
+            {"Orange",0x271e16,0x201811,0x3f3127,0x201811,0xf5efeb,0xc6b2a3,0xaa7e5d,0x6f543f,0x3f3127,0x6f543f,0xff9c52,0x31261c,0x5b4533},
+            {"Yellow",0x252214,0x1e1b10,0x3b3623,0x1e1b10,0xf4f2e9,0xc1ba9f,0xa09053,0x695f39,0x3b3623,0x695f39,0xe7c43c,0x2f2b1a,0x564d2f},
+            {"Red",   0x27181a,0x201315,0x3f292c,0x201315,0xf5eced,0xc6a7ab,0xaa666e,0x6f4449,0x3f292c,0x6f4449,0xff6678,0x312022,0x5b383d},
+            {"Pink",  0x271a20,0x20151a,0x3f2c35,0x20151a,0xf5edf1,0xc6abb7,0xaa6e8a,0x6f495b,0x3f2c35,0x6f495b,0xff78b7,0x312229,0x5b3d4c},
+        };
+        const char *xdg=getenv("XDG_CONFIG_HOME"), *h=getenv("HOME"); char sp[1024];
+        if(xdg&&*xdg) snprintf(sp,sizeof(sp),"%s/GnuChanSettings/system.conf",xdg);
+        else if(h&&*h) snprintf(sp,sizeof(sp),"%s/.config/GnuChanSettings/system.conf",h); else sp[0]='\0';
+        FILE *sf=sp[0]?fopen(sp,"r"):NULL; char name[64]="Purple";
+        if(sf){ char ln[512]; while(fgets(ln,sizeof(ln),sf)){ char *q=ln; while(*q==' '||*q=='\t')q++; if(strncmp(q,"ThemeColor",10)!=0) continue; char *e=strchr(q,'='); if(!e) continue; char *v=e+1; while(*v==' '||*v=='\t'||*v=='"'||*v=='\'')v++; size_t n=strcspn(v," \t\r\n\"'#;,"); if(n>0&&n<sizeof(name)){memcpy(name,v,n);name[n]='\0';} break;} fclose(sf);} 
+        for(size_t i=0;i<sizeof(presets)/sizeof(presets[0]);i++){ if(strcmp(presets[i].name,name)!=0) continue; const P *pr=&presets[i];
+            COL_BG=pr->bg; COL_SIDEBAR=pr->side; COL_HEADER=pr->head; COL_FOOTER=pr->foot; COL_TEXT=pr->text; COL_TEXT_DIM=pr->dim; COL_BORDER=pr->border; COL_SELECT=pr->sel; COL_BUTTON=pr->btn; COL_BUTTON_H=pr->btnh; COL_UPDATE=pr->accent; COL_ROW_ALT=pr->row_alt; COL_BTN_DISABLED=pr->btn_disabled; break; }
+    }
+}
 
 /* --- paket modeli -------------------------------------------------------- */
 
@@ -2851,7 +2924,7 @@ static void draw_package_list(Display *dpy, Window win, GC gc) {
                       (unsigned int)LIST_LEFT, (unsigned int)yy,
                       (unsigned int)(LIST_RIGHT - LIST_LEFT), (unsigned int)ITEM_H);
         } else if (i % 2 == 1) {
-            fill_rect(dpy, win, gc, get_color(dpy, 0x20112EU),
+            fill_rect(dpy, win, gc, get_color(dpy, COL_ROW_ALT),
                       (unsigned int)LIST_LEFT, (unsigned int)yy,
                       (unsigned int)(LIST_RIGHT - LIST_LEFT), (unsigned int)ITEM_H);
         }
@@ -3231,13 +3304,13 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
         draw_text(dpy, win, gc, get_color(dpy, 0xFFFFFFU),
                   bx + 8, by + 18, lbl);
     } else if (update_checks_disabled) {
-        fill_rect(dpy, win, gc, get_color(dpy, 0x392150U),
+        fill_rect(dpy, win, gc, get_color(dpy, COL_BTN_DISABLED),
                   bx, by, gc_w, bh);
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                   bx + 8, by + 18,
                   center_text("Checks disabled", "Denetim kapali"));
     } else if (github_check_done && github_check_failures == 0) {
-        fill_rect(dpy, win, gc, get_color(dpy, 0x392150U),
+        fill_rect(dpy, win, gc, get_color(dpy, COL_BTN_DISABLED),
                   bx, by, gc_w, bh);
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                   bx + 8, by + 18,
@@ -3250,7 +3323,7 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
                   center_text("GitHub check failed",
                               "GitHub Denetlenemedi"));
     } else if (loading_packages || checking_updates) {
-        fill_rect(dpy, win, gc, get_color(dpy, 0x392150U),
+        fill_rect(dpy, win, gc, get_color(dpy, COL_BTN_DISABLED),
                   bx, by, gc_w, bh);
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                   bx + 8, by + 18,
@@ -3260,7 +3333,7 @@ static void draw_footer(Display *dpy, Window win, GC gc) {
                       : center_text("Checking updates...",
                                     "Guncellemeler denetleniyor..."));
     } else {
-        fill_rect(dpy, win, gc, get_color(dpy, 0x392150U),
+        fill_rect(dpy, win, gc, get_color(dpy, COL_BTN_DISABLED),
                   bx, by, gc_w, bh);
         draw_text(dpy, win, gc, get_color(dpy, COL_TEXT_DIM),
                   bx + 8, by + 18,
@@ -3727,6 +3800,7 @@ static void *initial_load_worker(void *arg) {
 
 int main(int argc, char **argv) {
     gnuchan_lang_init();
+    load_theme_config();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) {
